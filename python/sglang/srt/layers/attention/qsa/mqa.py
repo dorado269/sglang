@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.utils.device import (
     is_gfx95_supported,
+    is_gfx1250_supported,
     is_hip,
     is_npu,
 )
@@ -28,6 +29,11 @@ try:
 except ImportError:
     tilelang = None
     T = None
+    HAS_TILELANG = False
+
+# TileLang's HIP copy.h has no buffer-resource descriptor for gfx1250, so its
+# kernels fail to compile there; use the torch reference implementations.
+if is_hip() and is_gfx1250_supported():
     HAS_TILELANG = False
 
 
