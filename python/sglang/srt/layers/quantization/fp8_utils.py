@@ -90,6 +90,13 @@ _is_sail = is_sail()
 # CK builds it lacks the MFMA/WMMA instructions those kernels rely on. Force the
 # pure-triton block-fp8 path on gfx1250.
 _use_aiter_ck = use_aiter() and not _is_gfx1250_supported
+# gfx1250's hipBLASLt has no rowwise-scaled FP8 GEMM; aiter's gemm_a8w8_bpreshuffle
+# runs per-token x per-channel FP8 there as a FlyDSL WMMA kernel instead of CK.
+_use_aiter_ptpc_gfx1250 = (
+    use_aiter()
+    and _is_gfx1250_supported
+    and not envs.SGLANG_DISABLE_GFX1250_FP8_GEMM.get()
+)
 _use_aiter_gfx95 = use_aiter_gfx95()
 _use_aiter_gfx942 = _use_aiter_ck and is_gfx942_supported()
 # Conservative, not a tuned crossover: ptpc beat block-fp8 up to M=512 on
@@ -370,6 +377,8 @@ if _use_aiter_ck:
         smallm_fp8_gemm,
         smallm_fp8_gemm_supported,
     )
+elif _use_aiter_ptpc_gfx1250:
+    from aiter import gemm_a8w8_bpreshuffle
 
 _use_aiter_mxfp8_gfx1250 = False
 if use_aiter() and _is_gfx1250_supported:
@@ -3313,6 +3322,9 @@ def use_aiter_bpreshuffle_gemm(output_size: int) -> bool:
     # is not a multiple of 64 raises "This GEMM is not supported!". Measured on
     # gfx950 for M=16384/N=32/K=4096, torch._scaled_mm rowwise runs that shape in
     # 14us against 90us for the cktile instance that does accept it.
+    if _use_aiter_ptpc_gfx1250:
+        # The FlyDSL WMMA kernel tiles N by 64, 96, 128, ... 512.
+        return output_size % 64 == 0 or output_size % 96 == 0
     return _use_aiter_ck and output_size % 64 == 0
 
 
@@ -3626,6 +3638,7 @@ def apply_fp8_linear(
         and (
             (USE_ROWWISE_TORCH_SCALED_MM and rowwise_scale_layout_supported)
             or _use_aiter_ck
+            or _use_aiter_ptpc_gfx1250
         )
     ):
         # into this sector means use dynamic per-token-per-channel quant
@@ -3643,7 +3656,8 @@ def apply_fp8_linear(
             # dtype -> output dtype
             gemm = (
                 smallm_fp8_gemm
-                if smallm_fp8_gemm_supported(qinput, weight.T, x_scale, output_dtype)
+                if _use_aiter_ck
+                and smallm_fp8_gemm_supported(qinput, weight.T, x_scale, output_dtype)
                 else gemm_a8w8_bpreshuffle
             )
             output = gemm(

@@ -542,6 +542,159 @@ def test_tilelang_mqa_decode_skips_rows_that_fit_topk():
         torch.testing.assert_close(a, b, rtol=2e-3, atol=2e-3)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_triton_mqa_matches_torch_reference(dtype):
+    """Triton scoring vs the fp32 torch reference on the same operands, with the
+    head-padded Q the decode graph passes (zero heads past the index heads)."""
+    from sglang.kernels.ops.attention.qsa_mqa import (
+        triton_qsa_mqa_decode,
+        triton_qsa_mqa_prefill,
+    )
+    from sglang.srt.layers.attention.qsa.kernel import qsa_fast_topk
+    from sglang.srt.layers.attention.qsa.mqa import (
+        torch_qsa_mqa_decode,
+        torch_qsa_mqa_prefill,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(3)
+    batch, max_pages, page_size, block_topk = 6, 256, 16, 512
+    q = torch.zeros(batch, 8, HEAD_DIM, device=device).to(dtype)
+    q[:, :NUM_Q_HEADS] = torch.randn(batch, NUM_Q_HEADS, HEAD_DIM, device=device).to(
+        dtype
+    )
+    cache = torch.randn(512, page_size, 1, HEAD_DIM, device=device).to(dtype)
+    page_table = torch.stack(
+        [torch.randperm(512, device=device)[:max_pages] for _ in range(batch)]
+    ).to(torch.int32)
+    context_lens = torch.randint(
+        600, max_pages * page_size + 1, (batch,), device=device
+    ).to(torch.int32)
+    max_model_len = max_pages * page_size
+    ref = torch_qsa_mqa_decode(q, cache, page_table, context_lens, max_model_len)
+    out = triton_qsa_mqa_decode(
+        q, cache, page_table, context_lens, max_model_len, num_query_heads=NUM_Q_HEADS
+    )
+    finite = torch.isfinite(ref)
+    assert torch.equal(finite, torch.isfinite(out))
+    torch.testing.assert_close(out[finite], ref[finite], rtol=2e-3, atol=2e-3)
+    row_starts = torch.zeros_like(context_lens)
+    sel_ref = _selected_score_multisets(
+        ref, qsa_fast_topk(ref, row_starts, context_lens, topk=block_topk)
+    )
+    sel_out = _selected_score_multisets(
+        ref, qsa_fast_topk(out, row_starts, context_lens, topk=block_topk)
+    )
+    for a, b in zip(sel_ref, sel_out):
+        torch.testing.assert_close(a, b, rtol=2e-3, atol=2e-3)
+    rows, keys = 70, 512
+    qp = torch.randn(rows, NUM_Q_HEADS, HEAD_DIM, device=device).to(dtype)
+    kp = torch.randn(keys, 1, HEAD_DIM, device=device).to(dtype)
+    row_starts = torch.zeros(rows, dtype=torch.int32, device=device)
+    row_ends = torch.randint(1, keys + 1, (rows,), device=device).to(torch.int32)
+    ref_p = torch_qsa_mqa_prefill(qp, kp, row_starts, row_ends)
+    out_p = triton_qsa_mqa_prefill(qp, kp, row_starts, row_ends)
+    finite = torch.isfinite(ref_p)
+    assert torch.equal(finite, torch.isfinite(out_p))
+    torch.testing.assert_close(out_p[finite], ref_p[finite], rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "lengths, rows_per_block",
+    [([700, 3000, 1500], 37), ([4096] * 6, 64), ([9000], 8)],
+)
+def test_triton_relative_prefill_matches_absolute(dtype, lengths, rows_per_block):
+    """The request-relative Triton layout holds the absolute layout's values in
+    each row's own window, also when row blocks straddle requests."""
+    from sglang.kernels.ops.attention.qsa_mqa import (
+        triton_qsa_mqa_prefill,
+        triton_qsa_mqa_prefill_relative,
+    )
+    from sglang.srt.layers.attention.qsa.mqa import torch_qsa_mqa_prefill_relative
+
+    q, k, starts, ends, width = _packed_prefill_case(
+        lengths, rows_per_block, torch.device("cuda"), dtype, seed=11, empty_rows=True
+    )
+    absolute = triton_qsa_mqa_prefill(q, k, starts, ends)
+    relative = triton_qsa_mqa_prefill_relative(q, k, starts, ends, width)
+    assert relative.shape == (q.shape[0], width)
+    for row in range(q.shape[0]):
+        s, e = int(starts[row]), int(ends[row])
+        torch.testing.assert_close(
+            relative[row, : e - s], absolute[row, s:e], rtol=1e-5, atol=1e-5
+        )
+    reference = torch_qsa_mqa_prefill_relative(q, k, starts, ends, width)
+    window = torch.arange(width, device=q.device) < (ends - starts).reshape(-1, 1)
+    torch.testing.assert_close(
+        relative[window], reference[window], rtol=2e-3, atol=2e-3
+    )
+
+
+@pytest.mark.parametrize("rows_per_request", [1, 4])
+def test_triton_mqa_decode_verify_rows_in_cuda_graph(rows_per_request):
+    """Graph verify rows: four rows per request share the request's page table
+    with increasing lengths, rows that fit k stay unscored, and a captured
+    launch scores replayed lengths and pages."""
+    from sglang.kernels.ops.attention.qsa_mqa import triton_qsa_mqa_decode
+    from sglang.srt.layers.attention.qsa.mqa import torch_qsa_mqa_decode
+
+    device = torch.device("cuda")
+    torch.manual_seed(9)
+    max_pages, page_size, block_topk = 512, 16, 512
+    max_model_len = max_pages * page_size
+    request_lens = [8000, 2100, 515, 300]
+    q = torch.zeros(4 * len(request_lens), 8, HEAD_DIM, device=device)
+    q[:, :NUM_Q_HEADS] = torch.randn(q.shape[0], NUM_Q_HEADS, HEAD_DIM, device=device)
+    q = q.to(torch.bfloat16)
+    cache = torch.randn(
+        2048, page_size, 1, HEAD_DIM, device=device, dtype=torch.bfloat16
+    )
+    page_table = torch.stack(
+        [torch.randperm(2048, device=device)[:max_pages] for _ in request_lens]
+    ).to(torch.int32)
+    page_table = page_table.repeat_interleave(4, dim=0)
+    lens = torch.tensor(
+        [n - 3 + j for n in request_lens for j in range(4)],
+        dtype=torch.int32,
+        device=device,
+    )
+
+    def run():
+        return triton_qsa_mqa_decode(
+            q,
+            cache,
+            page_table,
+            lens,
+            max_model_len,
+            min_scored_len=block_topk,
+            rows_per_request=rows_per_request,
+            num_query_heads=NUM_Q_HEADS,
+        )
+
+    def check(out):
+        ref = torch_qsa_mqa_decode(q, cache, page_table, lens, max_model_len)
+        for row, length in enumerate(lens.tolist()):
+            if length > block_topk:
+                torch.testing.assert_close(
+                    out[row, :length], ref[row, :length], rtol=2e-3, atol=2e-3
+                )
+
+    check(run())
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    lens.copy_(lens.view(-1, 4).flip(0).reshape(-1))
+    page_table.copy_(page_table.view(-1, 4, max_pages).flip(0).reshape(-1, max_pages))
+    graph.replay()
+    check(captured)
+
+
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_expand_block_indices_int_inputs(dtype):
     device = torch.device("cuda")

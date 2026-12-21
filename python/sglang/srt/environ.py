@@ -384,6 +384,12 @@ class Envs:
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.
     SGLANG_QSA_HIP_SPLITK_DECODE = EnvBool(True)
+    # QSA indexer scoring on HIP without TileLang (gfx1250): Triton MQA kernels
+    # instead of the torch reference implementations.
+    SGLANG_QSA_HIP_TRITON_MQA = EnvBool(True)
+    # QSA indexer top-k on HIP: aiter's FlyDSL radix top-k (stable: smallest
+    # index among tied scores) instead of the JIT fast_topk.
+    SGLANG_QSA_HIP_RADIX_TOPK = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
@@ -1203,7 +1209,9 @@ class Envs:
     # than the BF16 path it replaces and, under torch.compile, fails to lower
     # torch._scaled_mm at all. That is the part the code cannot tell you: this
     # is a diagnostic switch, not a supported off-ramp -- to actually stop
-    # serving FP8, drop --quantization fp8.
+    # serving FP8, drop --quantization fp8. It also takes aiter's per-token x
+    # per-channel FP8 GEMM out, which serves Quark per-channel FP8 checkpoints
+    # dequantized to BF16 instead.
     SGLANG_DISABLE_GFX1250_FP8_GEMM = EnvBool(False)
     # Kill-switch for the gfx115x kernels (Quark int4 W4A16 GEMMs and row pad, target-verify
     # attention, GDN prefill); each also falls back to the generic path where it does not apply.
@@ -1222,6 +1230,17 @@ class Envs:
     # Qwen4-Exp HC sites with <= 128 rows on gfx950: fold the per-branch norm and the
     # inject GEMV into a FlyDSL mix. Off by default: not bit-exact (~1 bf16 ulp).
     SGLANG_ROCM_OPT_QWEN4_FUSED_HC = EnvBool(False)
+    # HC mix sites with <= 64 rows on gfx1250: the two-launch Triton mix instead of
+    # the grid-barrier persistent kernel (same numerics).
+    SGLANG_ROCM_HC_MIX_TWOPASS = EnvBool(True)
+    # On top of that, fold the per-branch norm and the combine's inject GEMV into
+    # the two-pass mix (hc_per_branch_norm sites); ~1 bf16 ulp from unfused. Off by
+    # default: it saves two launches per site, but in the served model the decode
+    # step got slower (TPOT 7.05 vs 6.80 ms at 100K C=1 on MI455).
+    SGLANG_ROCM_HC_MIX_TWOPASS_FUSED = EnvBool(False)
+    # HC mix sites with >= 2048 rows on HIP: a BLAS down projection and a Triton up
+    # projection with the gate in its epilogue, instead of torch.compile.
+    SGLANG_HIP_HC_MIX_PREFILL = EnvBool(True)
     # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
     # insertion. Requires an AITER build with the fp8_e4m3_unit cache contract.
     # Enabled by default for supported configurations; set to 0 to disable.

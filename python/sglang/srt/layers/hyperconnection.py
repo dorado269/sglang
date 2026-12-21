@@ -13,6 +13,11 @@ from sglang.kernels.ops.elementwise.hc_triton import (
     hc_mix_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.kernels.ops.gemm.hc_mix_twopass import (
+    hc_apply_inject as hc_twopass_apply_inject,
+    hc_mix_twopass,
+    hc_mix_twopass_supported,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
@@ -21,18 +26,29 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip, is_npu
 from sglang.srt.utils.aiter import use_aiter
 
 _use_aiter = use_aiter()
 _is_npu = is_npu()
 _is_hip = is_hip()
+
+
+@lru_cache(maxsize=1)
+def _use_hc_twopass() -> bool:
+    # The persistent mix's device-scope grid barriers cost ~20 us per call on gfx1250.
+    return (
+        _is_hip and is_gfx1250_supported() and envs.SGLANG_ROCM_HC_MIX_TWOPASS.get()
+    )
 # Past this the fused kernel's one-program-per-branch gate loses to the JIT
 # combine plus a separate norm (41 vs 29 us at 2048 rows on MI355X).
 _HIP_COMBINE_NORM_MAX_ROWS = 512
 # From here the BLAS + fused-epilogue mix beats the torch.compile one on MI355X
 # (87 vs 129 us at 4096 rows; 44 vs 39 us at 1024).
 _HIP_PREFILL_MIX_MIN_ROWS = 2048
+# Past this the unfused norm, two-pass mix and combine beat the fused two-pass
+# mix on MI455 (25 vs 29 us at 64 rows).
+_TWOPASS_FUSED_MAX_ROWS = 32
 
 
 class _SM120Gate(NamedTuple):
@@ -74,6 +90,16 @@ def _apply_sm120_gate(
     if out is None:
         return combined.to(residual.dtype)
     return out.copy_(combined)
+
+
+class _InjectLogits(NamedTuple):
+    """This stage's inject logits [rows, hc_count] fp32, from the fused two-pass mix."""
+
+    logits: torch.Tensor
+
+    def tensor_split(self, sections: int) -> list["_InjectLogits"]:
+        """Row slices that follow the residual through attention-TP scatter."""
+        return [_InjectLogits(g) for g in self.logits.tensor_split(sections)]
 
 
 class _PendingCombine(NamedTuple):
@@ -260,6 +286,14 @@ class GatedResidual(nn.Module):
             )
         self._fused_hc_weights = None
         self._fused_hc_weight_key = None
+        # Decode-sized gfx1250 sites: the two-pass Triton mix; with a per-branch
+        # norm, the norm and the inject GEMV fold into it as well.
+        self._twopass_ok = use_mix and _use_hc_twopass()
+        self._twopass_fused_ok = (
+            self._twopass_ok
+            and self.config.hc_per_branch_norm
+            and envs.SGLANG_ROCM_HC_MIX_TWOPASS_FUSED.get()
+        )
 
         self._use_combine = use_combine
         self._gate_stream = None
@@ -393,6 +427,41 @@ class GatedResidual(nn.Module):
         # The fused combine never reads the normed slot.
         return mixed_input, (hyper_input, hyper_input, inject_logits)
 
+    def _twopass_fused_mix(self, hyper_input: torch.Tensor):
+        """Norm + mix (+ inject logits) on the raw residual; None when it does not fit."""
+        if hyper_input.shape[0] > _TWOPASS_FUSED_MAX_ROWS:
+            return None
+        down = self.input_mix_weight_down.weight
+        up = self.input_mix_weight_up.weight
+        norm_weight = self.hc_norm.weight
+        inject = self.block_inject_weight.weight if self._use_combine else None
+        if not hc_mix_twopass_supported(
+            hyper_input,
+            down,
+            up,
+            self.hc_count,
+            self.hidden_size,
+            norm_weight=norm_weight,
+            inject_weight=inject,
+        ):
+            return None
+        mixed_input, logits = hc_mix_twopass(
+            hyper_input,
+            down,
+            up,
+            self.hc_count,
+            self.hidden_size,
+            norm_weight=norm_weight,
+            eps=self.hc_norm.variance_epsilon,
+            inject_weight=inject,
+        )
+        # The inject combine never reads the normed slot.
+        return mixed_input.to(self.params_dtype), (
+            hyper_input,
+            hyper_input,
+            None if logits is None else _InjectLogits(logits),
+        )
+
     def _sm120_boundary_mix(
         self, hyper_input: torch.Tensor, pending: Optional[_PendingCombine]
     ):
@@ -461,6 +530,14 @@ class GatedResidual(nn.Module):
             and flydsl_hc_mix_supported(hyper_input, True)
         ):
             return self._fused_mix(hyper_input, sumsq=prepared_norm)
+        if (
+            self._twopass_fused_ok
+            and not torch.compiler.is_compiling()
+            and not is_batch_invariant_mode_enabled()
+        ):
+            fused = self._twopass_fused_mix(hyper_input)
+            if fused is not None:
+                return fused
 
         if isinstance(prepared_norm, _PendingCombine):
             fused = self._sm120_boundary_mix(hyper_input, prepared_norm)
@@ -576,6 +653,20 @@ class GatedResidual(nn.Module):
             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
                 self.params_dtype
             )
+        elif self._twopass_ok and hc_mix_twopass_supported(
+            hyper_input_normed,
+            self.input_mix_weight_down.weight,
+            self.input_mix_weight_up.weight,
+            self.hc_count,
+            self.hidden_size,
+        ):
+            mixed_input = hc_mix_twopass(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            )[0].to(self.params_dtype)
         elif fused_hc_mix_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,
@@ -591,6 +682,7 @@ class GatedResidual(nn.Module):
         elif (
             _is_hip
             and hyper_input_normed.shape[0] >= _HIP_PREFILL_MIX_MIN_ROWS
+            and envs.SGLANG_HIP_HC_MIX_PREFILL.get()
             and hc_mix_prefill_supported(
                 hyper_input_normed,
                 self.input_mix_weight_down.weight,
@@ -655,6 +747,9 @@ class GatedResidual(nn.Module):
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )
             return out, (sumsq if next_norm is not None else None)
+        if isinstance(partials, _InjectLogits):
+            # The next fused mix normalizes the raw residual itself.
+            return self.combine(block_output, residuals), None
         if isinstance(partials, _SM120Gate):
             if next_norm is not None and block_output.shape[0] > 0:
                 # The next stage's mix fills the placeholder before any read of it.
@@ -718,6 +813,10 @@ class GatedResidual(nn.Module):
             return hc_apply_inject(
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )[0]
+        if isinstance(partials, _InjectLogits):
+            return hc_twopass_apply_inject(
+                hyper_input, block_output, partials.logits, self.hc_count
+            )
         if isinstance(partials, _SM120Gate):
             return _apply_sm120_gate(block_output, hyper_input, partials.dots)
         if partials is not None:

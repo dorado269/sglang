@@ -100,8 +100,12 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
             else:
                 weight_scale = layer.weight_scale.data
             # gfx1250: hipBLASLt has no rowwise-scaled FP8 GEMM, so torch._scaled_mm
-            # fails for every shape; serve per-channel FP8 linears dequantized.
-            if _is_hip and (weight.shape[0] % 16 != 0 or _is_gfx1250):
+            # fails for every shape; only aiter's FlyDSL GEMM serves per-channel
+            # FP8 there, for the widths its tiles cover.
+            if _is_hip and (
+                weight.shape[0] % 16 != 0
+                or (_is_gfx1250 and not use_aiter_bpreshuffle_gemm(weight.shape[0]))
+            ):
                 # hipBLASLt needs the GEMM's N to be a multiple of 16 and
                 # torch._scaled_mm raises instead of padding. A narrow output
                 # partition cannot satisfy that at any batch size (Kimi-K3's KDA
