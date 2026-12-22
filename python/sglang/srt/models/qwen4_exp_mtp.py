@@ -200,8 +200,10 @@ def _mtp_fused_norm_linear_kernel(
 # Tile counters of the split-K path. Every launch leaves them at zero, so launches that
 # share them must not overlap: one set per (device, stream), as launches on one stream are
 # ordered. A zero fill inside a graph capture would run only at that graph's replays, so a
-# capture on a stream without counters takes the device's first set (allocated at model
-# init); replays of graphs that share a set must not overlap either.
+# capture on a stream without counters takes the device's first set, which the warmup
+# forwards in front of a capture allocate; replays of graphs that share a set must not
+# overlap either. Not allocated at model init: the memory saver would release them with the
+# weights, and nothing would zero them again on resume.
 _MTP_FUSED_COUNTERS: dict = {}
 _MTP_FUSED_MAX_TILES = 4096
 
@@ -211,7 +213,12 @@ def _mtp_fused_counters(device: torch.device) -> torch.Tensor:
     counters = _MTP_FUSED_COUNTERS.get(key)
     if counters is None:
         if torch.cuda.is_current_stream_capturing():
-            return _MTP_FUSED_COUNTERS[device]
+            counters = _MTP_FUSED_COUNTERS.get(device)
+            if counters is not None:
+                return counters
+            # Captured without a warmup: a set of this graph's own, not kept, which each
+            # of its replays zeroes first.
+            return torch.zeros(_MTP_FUSED_MAX_TILES, dtype=torch.int32, device=device)
         counters = torch.zeros(_MTP_FUSED_MAX_TILES, dtype=torch.int32, device=device)
         _MTP_FUSED_COUNTERS[key] = counters
         _MTP_FUSED_COUNTERS.setdefault(device, counters)
@@ -399,8 +406,6 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
 
         self._init_linear_projections(config)
         self._init_pre_fc_norms(config)
-        if _is_gfx1250 and torch.cuda.is_available():
-            _mtp_fused_counters(torch.device("cuda", torch.cuda.current_device()))
         return self._fuse_residual_linear_shared
 
     def _fuse_residual_linear_shared(
@@ -408,6 +413,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     ) -> torch.Tensor:
         if (
             _is_gfx1250
+            and not torch.compiler.is_compiling()
             and input_embeds.is_cuda
             and input_embeds.dim() == 2
             and hidden_states.dim() == 2
@@ -495,6 +501,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             # What embed() computes at TP1 unquantized: F.embedding with no output cast.
             if (
                 _is_gfx1250
+                and not torch.compiler.is_compiling()
                 and getattr(embed, "tp_size", 1) == 1
                 and isinstance(
                     getattr(embed, "quant_method", None), UnquantizedEmbeddingMethod

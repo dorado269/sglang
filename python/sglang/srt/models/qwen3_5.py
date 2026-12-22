@@ -1073,9 +1073,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
         )
         # The contiguous split kernel copies column ranges unchanged; the verify
-        # consumers (Conv1D update, ReplaySSM, gated norm) take the strided views.
+        # consumers (Conv1D update, ReplaySSM, gated norm) take the strided views. Not
+        # under torch.compile: a compiled graph may pass a view on as a contiguous copy
+        # while the kernels keep the stride read at trace time.
         use_verify_views = (
             _is_gfx1250
+            and not torch.compiler.is_compiling()
             and not use_fused_proj_conv
             and use_fused_contiguous_unpack
             and forward_batch.forward_mode.is_target_verify()

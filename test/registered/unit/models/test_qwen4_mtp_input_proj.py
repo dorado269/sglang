@@ -103,6 +103,70 @@ def test_fused_input_proj_counters_per_stream_and_graph_replay() -> None:
     assert not first.any()
 
 
+def test_fused_input_proj_capture_without_warmup(monkeypatch) -> None:
+    # No counters yet when the capture starts: the graph zeroes a set of its own at every
+    # replay, and the shared table stays empty.
+    from sglang.srt.models import qwen4_exp_mtp as m
+
+    ge, gh, we, wh = _weights(0)
+    g = torch.Generator(device="cuda").manual_seed(8)
+    xe = torch.randn(4, H, device="cuda", generator=g).bfloat16()
+    xh = torch.randn(4, HC * H, device="cuda", generator=g).bfloat16()
+    args = (xe, xh, ge, gh, we, wh, EPS, EPS, HC)
+    eager = mtp_fused_norm_linear(*args)
+    monkeypatch.setattr(m, "_MTP_FUSED_COUNTERS", {})
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+        out = mtp_fused_norm_linear(*args)
+    assert not m._MTP_FUSED_COUNTERS
+    for _ in range(3):
+        out.zero_()
+        graph.replay()
+        assert torch.equal(out, eager)
+
+
+@pytest.mark.parametrize("compiling", [False, True])
+def test_input_fusion_is_unfused_under_torch_compile(monkeypatch, compiling) -> None:
+    from types import SimpleNamespace
+
+    from sglang.srt.models import qwen4_exp_mtp as m
+
+    class Norm(torch.nn.Module):
+        def __init__(self, weight):
+            super().__init__()
+            self.weight, self.variance_epsilon = weight, EPS
+
+        def forward(self, x):
+            return _gemma_rms(x, self.weight).to(x.dtype)
+
+    ge, gh, we, wh = _weights(0)
+    fc_e, fc_h = (torch.nn.Linear(H, H, bias=False, device="meta") for _ in range(2))
+    fc_e.weight = torch.nn.Parameter(we, requires_grad=False)
+    fc_h.weight = torch.nn.Parameter(wh, requires_grad=False)
+    model = SimpleNamespace(
+        hc_count=HC,
+        hidden_size=H,
+        fc_embedding=fc_e,
+        fc_hidden=fc_h,
+        pre_fc_norm_embedding=Norm(ge),
+        pre_fc_norm_hidden=Norm(gh),
+    )
+    fused = []
+
+    def spy(*args):
+        fused.append(1)
+        return mtp_fused_norm_linear(*args)
+
+    monkeypatch.setattr(m, "_is_gfx1250", True)
+    monkeypatch.setattr(m, "mtp_fused_norm_linear", spy)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+    xe = torch.randn(4, H, device="cuda").bfloat16()
+    xh = torch.randn(4, HC * H, device="cuda").bfloat16()
+    fuse = m.Qwen4ExpForCausalLMMTP._fuse_residual_linear_shared
+    assert fuse(model, xe, xh).shape == (4, HC * H)
+    assert bool(fused) is not compiling
+
+
 @pytest.mark.parametrize("n", [1, 4, 16, 48])
 def test_embed_gather_matches_embedding(n: int) -> None:
     g = torch.Generator(device="cuda").manual_seed(n)
