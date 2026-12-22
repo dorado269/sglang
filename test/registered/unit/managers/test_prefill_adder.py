@@ -558,6 +558,38 @@ class TestPrefillAdder(CustomTestCase):
                 else:
                     self.assertEqual(req.extend_len, chunk_budget)
 
+    def test_memory_cut_continuation_ends_on_the_truncation_grid(self):
+        """REGRESSION: a continuation that memory cuts short of its chunk limit
+        ends on the truncation grid, where the next chunk must start (QSA
+        asserts it); memory short of the next grid point waits."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        prefix_len, rest = 2944, 31352
+        # (free KV tokens, chunk tokens, alignment, expected chunk; None waits)
+        cases = (
+            (7990, 16384, 4, 7988),
+            (7992, 16384, 4, 7992),
+            (3, 16384, 4, None),
+            # A cut at the chunk limit keeps its length.
+            (100_000, 4002, 4, 4002),
+        )
+        for available, chunk_tokens, align, expected in cases:
+            with self.subTest(available=available, chunk=chunk_tokens, align=align):
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(page_size=64, rem_chunk_tokens=16384)
+                req = self.create_shared_req("continuation")
+                req.prefix_len = prefix_len
+                req.full_untruncated_fill_ids = list(range(prefix_len + rest))
+                self.assertIs(adder.add_chunked_req(req, chunk_tokens, align), req)
+                if expected is None:
+                    self.assertIsNone(req.extend_end)
+                    self.assertTrue(adder.chunked_req_waits)
+                    self.assertEqual(adder.can_run_list, [])
+                else:
+                    self.assertEqual(req.extend_len, expected)
+                    self.assertEqual(adder.can_run_list, [req])
+
     def test_exact_chunk_fill_keeps_mamba_chunks_page_aligned(self):
         # A Mamba checkpoint only lands on a page-aligned chunk end, so an
         # off-grid chunk leaves the rest of the prompt uncacheable. Without
