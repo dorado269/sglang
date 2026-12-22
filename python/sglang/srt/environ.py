@@ -390,6 +390,16 @@ class Envs:
     # QSA indexer top-k on HIP: aiter's FlyDSL radix top-k (stable: smallest
     # index among tied scores) instead of the JIT fast_topk.
     SGLANG_QSA_HIP_RADIX_TOPK = EnvBool(True)
+    # Qwen3.8 QSA decode on MI455X: the split-K sparse decode launched with
+    # 32-key tiles and a 3-stage pipeline.
+    SGLANG_QWEN38_OPT_SPARSE_DECODE = EnvBool(False)
+    # Qwen3.8 QSA indexer: draft extend shares compressed-key reads like VERIFY;
+    # graph decode runs q prep + key compression, and the MTP selection lookup /
+    # capture, in one launch each.
+    SGLANG_QWEN38_OPT_QSA_INDEXER = EnvBool(False)
+    # Qwen3.8 QSA graph decode: the sparse decode and the MTP capture expand the
+    # top-k's blocks while loading, instead of a block-expansion launch.
+    SGLANG_QWEN38_OPT_SPARSE_BLOCKS = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device

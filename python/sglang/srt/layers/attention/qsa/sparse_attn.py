@@ -1,5 +1,6 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
+import functools
 from typing import Optional
 
 import torch
@@ -10,6 +11,7 @@ from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     dequant_compressed_kv_fp4,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 
 _H20_CONFIGS = [
     (32, (32, 8, 2)),
@@ -556,17 +558,27 @@ def _sparse_gqa_decode_split(
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     SPLIT_LEN: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr = False,
+    BLOCK_TOPK: tl.constexpr = 512,
+    RATIO: tl.constexpr = 4,
 ):
     """One query row x one KV head group over one split of its selected tokens.
 
     ``indices`` are logical positions of the row's request (-1 or past
     ``seq_lens[row]`` is not attended); K/V are read in place from the pool
     through ``req_to_token[row_req[row]]``. Writes the split's normalized
-    output and its log2-sum-exp for ``_sparse_gqa_decode_combine``."""
+    output and its log2-sum-exp for ``_sparse_gqa_decode_combine``.
+
+    With ``BLOCK_ROWS`` the row holds the top-k's BLOCK_TOPK blocks instead, and
+    token ``c`` is what ``expand_qsa_block_indices`` would write at column ``c``
+    for a graph row (query position ``seq_len - 1``, ``min(seq_len // RATIO,
+    BLOCK_TOPK)`` valid blocks first)."""
     row = tl.program_id(0).to(tl.int64)
     group = tl.program_id(1)
     split = tl.program_id(2)
     seq_len = tl.load(seq_lens + row)
+    tail_start = (seq_len // RATIO) * RATIO
+    expanded_end = tl.minimum(tail_start, BLOCK_TOPK * RATIO)
     req = tl.load(row_req + row).to(tl.int64)
     offs_h = tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM)
@@ -589,7 +601,16 @@ def _sparse_gqa_decode_split(
     split_start = split * SPLIT_LEN
     for start in range(0, SPLIT_LEN, BLOCK_N):
         cols = split_start + start + offs_n
-        position = tl.load(idx_row + cols, mask=cols < topk, other=-1)
+        if BLOCK_ROWS:
+            block = tl.load(idx_row + cols // RATIO, mask=cols < expanded_end, other=-1)
+            tail = tail_start + cols - expanded_end
+            position = tl.where(
+                cols < expanded_end,
+                tl.where(block >= 0, block * RATIO + cols % RATIO, -1),
+                tl.where(cols - expanded_end < RATIO - 1, tail, -1),
+            )
+        else:
+            position = tl.load(idx_row + cols, mask=cols < topk, other=-1)
         valid = (position >= 0) & (position < seq_len)
         slot = tl.load(slot_row + position, mask=valid, other=0).to(tl.int64)
         keys = tl.load(
@@ -665,6 +686,58 @@ def _sparse_gqa_decode_combine(
 # Programs one split-K decode launch aims for: enough to spread a few rows'
 # 2K-token selections over every CU without splitting below one key tile.
 _DECODE_SPLIT_TARGET_PROGRAMS = 512
+_RETUNED_DECODE_CONFIG = (32, 512, 4, 3)
+
+
+def _sparse_decode_retuned() -> bool:
+    return envs.SGLANG_QWEN38_OPT_SPARSE_DECODE.get()
+
+
+_BLOCK_RATIO = 4
+
+
+def qsa_block_rows_enabled() -> bool:
+    return (
+        envs.SGLANG_QWEN38_OPT_SPARSE_BLOCKS.get()
+        and _block_rows_reach_splitk()
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _block_rows_reach_splitk() -> bool:
+    # Block rows are understood only by sparse_gqa_decode_splitk_triton: the decode
+    # the backend takes on HIP with SGLANG_QSA_HIP_SPLITK_DECODE, unless the fused
+    # FlyDSL decode (gfx950) applies first.
+    from sglang.srt.utils.device import is_gfx95_supported, is_hip
+
+    return is_hip() and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get() and not is_gfx95_supported()
+
+
+def qsa_block_rows(block_indices: torch.Tensor) -> torch.Tensor:
+    """The decode top-k's [rows, block_topk] blocks as block rows [rows, 1,
+    block_topk]. The backend expands only [rows, block_topk] selections, so these
+    reach ``sparse_gqa_decode_splitk_triton`` as they are, which expands them while
+    it loads. Graph rows only: the expansion takes ``seq_len - 1`` as the query
+    position and the top-k's ``min(seq_len // 4, block_topk)`` valid blocks first."""
+    return block_indices.to(torch.int32).contiguous().unsqueeze(1)
+
+
+def qsa_token_rows(indices: torch.Tensor, seq_lens: torch.Tensor) -> torch.Tensor:
+    """Block rows expanded to the token rows ``expand_qsa_block_indices`` writes;
+    token rows as they are."""
+    if indices.ndim != 3:
+        return indices
+    from sglang.srt.layers.attention.qsa.kernel import triton_expand_qsa_block_indices
+
+    blocks = indices.view(indices.shape[0], indices.shape[2])
+    seq_lens = seq_lens[: blocks.shape[0]].to(torch.int32)
+    return triton_expand_qsa_block_indices(
+        blocks,
+        (seq_lens - 1).clamp_min(0),
+        seq_lens,
+        _BLOCK_RATIO,
+        blocks.shape[1] * _BLOCK_RATIO,
+    )
 
 
 def sparse_gqa_decode_splitk_triton(
@@ -677,6 +750,7 @@ def sparse_gqa_decode_splitk_triton(
     seq_lens,
     scale,
     num_splits: Optional[int] = None,
+    config: Optional[tuple] = None,
 ):
     """Sparse GQA decode / verify over KV-pool slots, split over the selection.
 
@@ -684,21 +758,36 @@ def sparse_gqa_decode_splitk_triton(
     ``row_req_pool_indices[r]`` that are ``>= 0`` and below ``seq_lens[r]``,
     reading K/V in place (no packed copy). The row's selection is split into
     ``num_splits`` chunks whose partial softmax results one combine pass merges,
-    so a handful of rows still occupy the whole GPU."""
+    so a handful of rows still occupy the whole GPU.
+
+    ``indices`` of shape [rows, 1, block_topk] are block rows
+    (``qsa_block_rows``): the split kernel expands them while it loads."""
     rows, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     group_size = num_q_heads // num_kv_heads
-    topk = indices.shape[-1]
+    block_rows = indices.ndim == 3
+    if block_rows:
+        indices = indices.view(indices.shape[0], indices.shape[2])
+    block_topk = indices.shape[-1]
+    topk = block_topk * _BLOCK_RATIO + _BLOCK_RATIO - 1 if block_rows else block_topk
     out = torch.empty_like(q)
     if rows == 0:
         return out
     assert indices.ndim == 2 and indices.stride(-1) == 1
     assert req_to_token.stride(-1) == 1
     assert q.stride(-1) == 1 and k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
-    block_n = 64
+    if config is None and _sparse_decode_retuned():
+        config = _RETUNED_DECODE_CONFIG
+    # (key tile, target programs, num_warps, num_stages)
+    block_n, target_programs, num_warps, num_stages = config or (
+        64,
+        _DECODE_SPLIT_TARGET_PROGRAMS,
+        4,
+        1,
+    )
     num_tiles = triton.cdiv(topk, block_n)
     if num_splits is None:
-        num_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
+        num_splits = triton.cdiv(target_programs, rows * num_kv_heads)
     num_splits = max(1, min(num_splits, num_tiles))
     tiles_per_split = triton.cdiv(num_tiles, num_splits)
     num_splits = triton.cdiv(num_tiles, tiles_per_split)
@@ -740,8 +829,11 @@ def sparse_gqa_decode_splitk_triton(
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SPLIT_LEN=tiles_per_split * block_n,
-        num_warps=4,
-        num_stages=1,
+        BLOCK_ROWS=block_rows,
+        BLOCK_TOPK=block_topk,
+        RATIO=_BLOCK_RATIO,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     _sparse_gqa_decode_combine[(rows, num_q_heads)](
         part_out,
@@ -1333,6 +1425,205 @@ def qwen_sparse_fp4_kv_gather_paged_triton(
         BLOCK_GROUP=max(triton.next_power_of_2(group), 2),
         num_warps=4,
     )
+
+
+def qsa_mtp_fused_enabled() -> bool:
+    return envs.SGLANG_QWEN38_OPT_QSA_INDEXER.get()
+
+
+@triton.jit
+def _mtp_lookup_kernel(
+    Indices,
+    CapturedLen,
+    Requests,
+    Positions,
+    Out,
+    stride_req,
+    slot_offset,
+    len_offset,
+    FROZEN: tl.constexpr,
+    TAIL: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    req = tl.load(Requests + row).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    frozen = tl.load(
+        Indices + slot_offset + req * stride_req + cols, mask=cols < FROZEN, other=-1
+    )
+    count = tl.sum((frozen >= 0).to(tl.int32), axis=0)
+    base = tl.load(CapturedLen + len_offset + req).to(tl.int64)
+    current = tl.load(Positions + row).to(tl.int64)
+    t = cols - count
+    tail = base + t
+    out = tl.where(cols < FROZEN, frozen, -1).to(tl.int64)
+    out = tl.where((t >= 0) & (t < TAIL), tl.where(tail <= current, tail, -1), out)
+    tl.store(
+        Out + row.to(tl.int64) * (FROZEN + TAIL) + cols,
+        out.to(Out.dtype.element_ty),
+        mask=cols < FROZEN + TAIL,
+    )
+
+
+def qsa_mtp_lookup_triton(state, req_pool_indices, current_positions, layer_id):
+    """`QSAMTPSharedSparseIndices.lookup` in one launch, with the same output."""
+    slot = state.layer_slots[int(layer_id)]
+    rows = req_pool_indices.numel()
+    width = state.indices.shape[2]
+    out = torch.empty(
+        (rows, width), dtype=state.indices.dtype, device=state.indices.device
+    )
+    if rows == 0:
+        return out
+    _mtp_lookup_kernel[(rows,)](
+        state.indices,
+        state.captured_len,
+        req_pool_indices.contiguous(),
+        current_positions.contiguous(),
+        out,
+        state.indices.stride(1),
+        slot * state.indices.stride(0),
+        slot * state.captured_len.stride(0),
+        FROZEN=width - state.tail_width,
+        TAIL=state.tail_width,
+        BLOCK=triton.next_power_of_2(width),
+        num_warps=4,
+    )
+    return out
+
+
+def qsa_mtp_lookup(sparse_backend, forward_batch, layer_id):
+    """`lookup_mtp_sparse_indices` of the sparse backend in one launch."""
+    metadata = sparse_backend.get_indexer_metadata(layer_id, forward_batch)
+    positions = metadata.decode_logical_positions
+    if positions is None:
+        positions = metadata.get_seqlens_expanded() - 1
+    return qsa_mtp_lookup_triton(
+        sparse_backend._mtp_shared_sparse_indices,
+        forward_batch.req_pool_indices,
+        positions,
+        layer_id,
+    )
+
+
+@triton.jit
+def _mtp_capture_kernel(
+    TopK,
+    stride_topk,
+    num_rows,
+    ExtendLens,
+    Accept,
+    front_tokens,
+    Requests,
+    SeqLens,
+    TokenToBatch,
+    Indices,
+    CapturedLen,
+    stride_req,
+    slot_offset,
+    len_offset,
+    trash_row,
+    batch,
+    HAS_ACCEPT: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+    BLOCK: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr = False,
+    BLOCK_TOPK: tl.constexpr = 512,
+    RATIO: tl.constexpr = 4,
+):
+    b = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_B)
+    lens = tl.load(ExtendLens + offs, mask=offs < batch, other=0).to(tl.int64)
+    block_end = tl.sum(tl.where(offs <= b, lens, 0), axis=0) - 1
+    extend_len = tl.load(ExtendLens + b).to(tl.int64)
+    anchor = block_end
+    if HAS_ACCEPT:
+        accepted = tl.load(Accept + b).to(tl.int64)
+        anchor = block_end - (extend_len - front_tokens - accepted)
+    anchor = tl.minimum(tl.maximum(anchor, 0), num_rows - 1)
+    req = tl.load(Requests + b).to(tl.int64)
+    dest = tl.where((extend_len > 0) & (req > 0), req, trash_row)
+    seq = tl.load(SeqLens + tl.load(TokenToBatch + anchor).to(tl.int64))
+    cols = tl.arange(0, BLOCK)
+    if BLOCK_ROWS:
+        # The anchor row expanded as in _sparse_gqa_decode_split.
+        tail_start = (seq // RATIO) * RATIO
+        expanded_end = tl.minimum(tail_start, BLOCK_TOPK * RATIO)
+        block = tl.load(
+            TopK + anchor * stride_topk + cols // RATIO, mask=cols < expanded_end, other=-1
+        )
+        tail = tail_start + cols - expanded_end
+        position = block * RATIO + cols % RATIO
+        values = tl.where(
+            cols < expanded_end,
+            tl.where((block >= 0) & (position < seq), position, -1),
+            tl.where((cols - expanded_end < RATIO - 1) & (tail < seq), tail, -1),
+        )
+    else:
+        values = tl.load(TopK + anchor * stride_topk + cols, mask=cols < WIDTH)
+    tl.store(
+        Indices + slot_offset + dest * stride_req + cols,
+        values.to(Indices.dtype.element_ty),
+        mask=cols < WIDTH,
+    )
+    tl.store(CapturedLen + len_offset + dest, seq.to(CapturedLen.dtype.element_ty))
+
+
+def qsa_mtp_capture(sparse_backend, topk_indices, forward_batch, layer_id, metadata):
+    """The sparse backend's `capture_mtp_sparse_indices` for draft-extend rows laid
+    out by extend lengths (graph replays and DRAFT_EXTEND_V2), in one launch.
+    Returns False where the backend's own path must run instead."""
+    if topk_indices.shape[0] == 0:
+        return True
+    if metadata is None:
+        metadata = sparse_backend.get_indexer_metadata(layer_id, forward_batch)
+    if not (metadata.is_cuda_graph or forward_batch.forward_mode.is_draft_extend_v2()):
+        return False
+    block_rows = topk_indices.dim() == 3
+    if block_rows:
+        topk_indices = topk_indices.view(topk_indices.shape[0], topk_indices.shape[2])
+    if topk_indices.dim() != 2 or topk_indices.stride(1) != 1:
+        return False
+    state = sparse_backend._mtp_shared_sparse_indices
+    bs = int(forward_batch.batch_size)
+    requests = forward_batch.req_pool_indices
+    if bs == 0 or requests.numel() < bs:
+        return True
+    extend_lens = sparse_backend._capture_extend_seq_lens(forward_batch)
+    spec_info = forward_batch.spec_info
+    accept = getattr(spec_info, "num_accept_tokens", None)
+    has_accept = accept is not None and accept.numel() >= bs
+    slot = state.layer_slots[int(layer_id)]
+    block_topk = topk_indices.shape[1]
+    width = block_topk * _BLOCK_RATIO + _BLOCK_RATIO - 1 if block_rows else block_topk
+    _mtp_capture_kernel[(bs,)](
+        topk_indices,
+        topk_indices.stride(0),
+        topk_indices.shape[0],
+        extend_lens.contiguous(),
+        accept.contiguous() if has_accept else extend_lens,
+        int(spec_info.num_front_tokens) if has_accept else 0,
+        requests.contiguous(),
+        metadata.sequence_lengths.contiguous(),
+        metadata.get_token_to_batch_idx().contiguous(),
+        state.indices,
+        state.captured_len,
+        state.indices.stride(1),
+        slot * state.indices.stride(0),
+        slot * state.captured_len.stride(0),
+        state.trash_row,
+        bs,
+        HAS_ACCEPT=has_accept,
+        WIDTH=width,
+        BLOCK_B=triton.next_power_of_2(bs),
+        BLOCK=triton.next_power_of_2(width),
+        BLOCK_ROWS=block_rows,
+        BLOCK_TOPK=block_topk,
+        RATIO=_BLOCK_RATIO,
+        num_warps=4,
+    )
+    return True
 
 
 __all__ = [

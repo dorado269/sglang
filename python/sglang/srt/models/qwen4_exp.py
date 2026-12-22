@@ -2238,12 +2238,20 @@ class Qwen4ExpAttentionDecoderLayer(
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
+        from sglang.srt.layers.attention.qsa.sparse_attn import (
+            qsa_mtp_capture,
+            qsa_mtp_fused_enabled,
+            qsa_mtp_lookup,
+            qsa_token_rows,
+        )
 
         sparse_backend = get_attn_backend().resolve(forward_batch.forward_mode)
         should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
         if should_reuse is not None and should_reuse(forward_batch):
             # MTP decode steps reuse the draft-extend's target-aligned
             # selection; the indexer never runs inside the decode graph.
+            if qsa_mtp_fused_enabled():
+                return qsa_mtp_lookup(sparse_backend, forward_batch, self.layer_id)
             return sparse_backend.lookup_mtp_sparse_indices(
                 forward_batch, self.layer_id
             )
@@ -2271,9 +2279,22 @@ class Qwen4ExpAttentionDecoderLayer(
             sparse_backend, "should_capture_mtp_sparse_indices", None
         )
         if should_capture is not None and should_capture(forward_batch):
-            sparse_backend.capture_mtp_sparse_indices(
-                topk_indices, forward_batch, self.layer_id, metadata=indexer_metadata
-            )
+            if not (
+                qsa_mtp_fused_enabled()
+                and qsa_mtp_capture(
+                    sparse_backend,
+                    topk_indices,
+                    forward_batch,
+                    self.layer_id,
+                    indexer_metadata,
+                )
+            ):
+                sparse_backend.capture_mtp_sparse_indices(
+                    qsa_token_rows(topk_indices, indexer_metadata.sequence_lengths),
+                    forward_batch,
+                    self.layer_id,
+                    metadata=indexer_metadata,
+                )
         return topk_indices
 
     def self_attention(

@@ -66,6 +66,83 @@ def _jit_qsa_indexer_module(
     )
 
 
+@cache_once
+def _jit_qsa_indexer_fused_module(
+    dtype: torch.dtype, out_dtype: torch.dtype, head_dim: int, is_neox_style: bool
+) -> Module:
+    """The q-prep + k-compress single-launch kernel, one specialisation."""
+    args = make_cpp_args(
+        dtype, out_dtype, head_dim, is_neox_style, is_arch_support_pdl()
+    )
+    return load_jit(
+        "qsa_indexer_fused",
+        *args,
+        cuda_files=["attention/qsa_indexer.cuh"],
+        cuda_wrappers=[("prep_compress", f"qsa_index_prep_compress<{args}>")],
+    )
+
+
+def qsa_index_q_prep_compress(
+    qk: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    axis_map: torch.Tensor,
+    q_weight: torch.Tensor,
+    cache_loc: torch.Tensor,
+    key_state_buffer: torch.Tensor,
+    rope_position_buffer: torch.Tensor,
+    num_q_heads: int,
+    rotary_dim: int,
+    q_eps: float,
+    is_neox_style: bool,
+    q_heads_padded: int,
+    out_dtype: torch.dtype,
+    group_locs: torch.Tensor,
+    k_weight: torch.Tensor,
+    write_locs: torch.Tensor,
+    compressed_k_buffer: torch.Tensor,
+    compress_ratio: int,
+    k_eps: float,
+    rows_per_cta: int,
+) -> torch.Tensor:
+    """``qsa_index_q_norm_rope_store`` followed by ``qsa_index_k_compress_store``
+    in one launch, for graph decode rows where row t owns group t
+    (``group_locs`` / ``write_locs`` have one entry per token). A CTA takes
+    ``rows_per_cta`` consecutive rows: every row of a request, so a group never
+    reads a ring entry another CTA writes in the same launch."""
+    num_tokens = qk.shape[0]
+    head_dim = q_weight.shape[0]
+    if positions.ndim == 1:
+        positions = positions.unsqueeze(0)
+    q_out = torch.empty(
+        (num_tokens, q_heads_padded, head_dim), dtype=out_dtype, device=qk.device
+    )
+    module = _jit_qsa_indexer_fused_module(qk.dtype, out_dtype, head_dim, is_neox_style)
+    module.prep_compress(
+        qk,
+        q_out,
+        q_weight,
+        cos_sin_cache,
+        axis_map,
+        positions,
+        positions.shape[0],
+        cache_loc,
+        key_state_buffer,
+        rope_position_buffer,
+        num_q_heads,
+        rotary_dim,
+        q_eps,
+        group_locs,
+        k_weight,
+        write_locs,
+        compressed_k_buffer,
+        compress_ratio,
+        k_eps,
+        rows_per_cta,
+    )
+    return q_out
+
+
 def qsa_index_q_norm_rope_store(
     qk: torch.Tensor,
     positions: torch.Tensor,
