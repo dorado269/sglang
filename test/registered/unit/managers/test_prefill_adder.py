@@ -590,6 +590,27 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertEqual(req.extend_len, expected)
                     self.assertEqual(adder.can_run_list, [req])
 
+    def test_memory_cut_keeps_deterministic_chunks_from_an_off_grid_hit(self):
+        """REGRESSION: deterministic Mamba kernels chunk each extend from its
+        start, so a continuation resuming off the grid after a cache hit still
+        runs whole grid chunks; flooring its end to the grid split one."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        grid, prefix_len = 64, 37 + 64
+        # A 37-token hit, then one grid chunk: ample KV, then KV short of the chunk.
+        for available, chunk_tokens in ((100_000, 100), (100, 4096)):
+            with self.subTest(available=available, chunk=chunk_tokens):
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(rem_chunk_tokens=chunk_tokens)
+                adder.mamba_chunk_grid = grid
+                adder.strict_chunk_grid = True
+                req = self.create_shared_req("continuation")
+                req.prefix_len = prefix_len
+                req.full_untruncated_fill_ids = list(range(prefix_len + 1000))
+                self.assertIs(adder.add_chunked_req(req, chunk_tokens, grid), req)
+                self.assertEqual(req.extend_len, grid)
+
     def test_exact_chunk_fill_keeps_mamba_chunks_page_aligned(self):
         # A Mamba checkpoint only lands on a page-aligned chunk end, so an
         # off-grid chunk leaves the rest of the prompt uncacheable. Without

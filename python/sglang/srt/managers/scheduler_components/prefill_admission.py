@@ -225,6 +225,22 @@ def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> 
     )
 
 
+def mamba_checkpoints_count_from_extend(tree_cache: Optional[BasePrefixCache]) -> bool:
+    """Whether the tree takes Mamba checkpoints counted from each extend's start
+    (extra buffer without DCP). Their keys are floored to the page, so an extend
+    starting off the page grid would publish a state computed past its key."""
+    ctx = get_context()
+    return bool(
+        tree_cache is not None
+        and ctx.is_config_namespace_published("exec")
+        and ctx.is_config_namespace_published("parallel")
+        and get_exec().mamba.enable_mamba_extra_buffer
+        and not get_parallel().dcp_enabled
+        and tree_cache.supports_mamba()
+        and not tree_cache.disable
+    )
+
+
 class PrefillAdder:
     def __init__(
         self,
@@ -258,6 +274,12 @@ class PrefillAdder:
         )
         self.windows_retire_behind_checkpoints = windows_retire_behind_checkpoints(
             tree_cache
+        )
+        # Whether a continuation cut short of its prompt must end on a page.
+        self.continuations_end_on_pages = (
+            page_size > 1
+            and dllm_config is None
+            and mamba_checkpoints_count_from_extend(tree_cache)
         )
         # Whether every cut must land on that grid, never below it.
         self.strict_chunk_grid = (
@@ -1117,15 +1139,13 @@ class PrefillAdder:
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
         if truncation_align_size and new_len < min(limit, cand_extend_input_len):
-            # A chunk cut short of its limit ends on the truncation grid, where
-            # the next chunk must start; memory short of the next point waits.
-            end = (
-                (req.prefix_len + new_len)
-                // truncation_align_size
-                * truncation_align_size
-            )
-            if end <= req.prefix_len:
-                return None
+            # A memory cut keeps the truncation alignment counted from the chunk
+            # start, as a first chunk's cut does: deterministic kernels chunk there.
+            new_len = new_len // truncation_align_size * truncation_align_size
+        if self.continuations_end_on_pages and 0 < new_len < cand_extend_input_len:
+            # The next chunk starts on a page (a QSA group multiple): its Mamba
+            # checkpoints are counted from that start and keyed on pages.
+            end = (req.prefix_len + new_len) // self.page_size * self.page_size
             new_len = end - req.prefix_len
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.

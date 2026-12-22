@@ -3,6 +3,7 @@
 import itertools
 import unittest
 from array import array
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -20,7 +21,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
@@ -627,6 +630,109 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
         # leaves a 15-token key: the finish keeps the prompt's state at 8.
         states = _spec_request_states(2, "extra_buffer", True, 11, (2, 4), 0)
         self.assertEqual(states, [(8, 8)])
+
+
+CUT_PAGE = 64
+CUT_PROMPT = list(range(1, 4 * CUT_PAGE + 1))
+
+
+def _cut_prefill_restored_depths(level, *, free_kv=None, chunk_tokens=None):
+    """Prefill CUT_PROMPT through admission, extend tracking and the cache: one
+    page, then a chunk cut by ``free_kv`` or ``chunk_tokens``, then the rest.
+    Returns (matched length, depth of the restored state) for a second request
+    that shares the prompt up to each kept state and then diverges."""
+    cfg = CacheConfig(
+        page_size=CUT_PAGE,
+        components=(ComponentType.FULL, ComponentType.MAMBA),
+        enable_mamba_extra_buffer=True,
+        enable_mamba_extra_buffer_lazy=True,
+        kv_size=512,
+        max_context_len=512,
+        hybrid_cache_checkpoints_level=level,
+        is_eagle=True,
+    )
+    fixtures = "sglang.test.kits.unified_radix_cache.fixtures"
+    with (
+        patch(f"{fixtures}.get_device", return_value="cpu"),
+        patch(
+            f"{fixtures}.TokenToKVPoolAllocator",
+            partial(PagedTokenToKVPoolAllocator, page_size=CUT_PAGE),
+        ),
+    ):
+        cache, allocator, pool = build_fixture(cfg, mamba_cache_chunk_size=CUT_PAGE)
+    with get_context().override_server_args(
+        mamba_radix_cache_strategy="extra_buffer_lazy",
+        _mamba_cache_chunk_size=CUT_PAGE,
+        mamba_track_interval=262144,
+        hybrid_cache_checkpoints_level=level,
+    ):
+        req = _running_req(cache, allocator, pool, up_to=CUT_PAGE, prompt=CUT_PROMPT)
+        batch = ScheduleBatch(reqs=[req])
+        batch.tree_cache = cache
+        batch.req_to_token_pool = pool
+        batch.token_to_kv_pool_allocator = allocator
+        batch.model_config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(mamba_chunk_size=CUT_PAGE)
+        )
+        # How many tokens the state in each tracking slot has consumed.
+        written = {}
+        while True:
+            req.kv.kv_committed_len = req.extend_end
+            entry = batch._mamba_radix_cache_v2_req_prepare_for_extend(req)
+            if entry.track_mask:
+                slot = req.kv.mamba_ping_pong_track_buffer[entry.track_position]
+                written[int(slot)] = req.kv.mamba_last_track_seqlen
+            checkpoint_kv_cache(req, cache)
+            if req.prefix_len == len(CUT_PROMPT):
+                break
+            adder = PrefillAdder(CUT_PAGE, cache, allocator, None, 1.0, 512, 128)
+            chunk = adder.chunk_budget(req)
+            if req.prefix_len == CUT_PAGE:
+                if free_kv is not None:
+                    adder.memory_budget.total_offset += adder.rem_total_tokens - free_kv
+                chunk = chunk_tokens or chunk
+            # QSA's compress ratio, as the scheduler sets it for a QSA model.
+            adder.add_chunked_req(req, chunk, 4)
+            assert adder.can_run_list == [req]
+        req.output_ids.append(999)
+        req.refresh_fill_ids()
+        req.finished_reason = FINISH_LENGTH(length=1)
+        cache.checkpoint(req, up_to=len(CUT_PROMPT))
+        depths = []
+        end = len(CUT_PROMPT)
+        while end > 0:
+            diverged = CUT_PROMPT[:end] + [-1]
+            match = cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", diverged)))
+            )
+            if match.device_prefix_len == 0:
+                break
+            slot = cache.tree_core.get_component_device_value(
+                match.best_match_node, ComponentType.MAMBA
+            )
+            depths.append(
+                (match.device_prefix_len, written.get(int(slot.reshape(-1)[0])))
+            )
+            end = match.device_prefix_len - 1
+        cache.unlock(req.lock)
+        return depths
+
+
+class TestCutContinuationState(CustomTestCase):
+    """REGRESSION: Mamba checkpoints count from each extend's start and are keyed
+    on pages, so a chunk cut off the page grid published a state computed past
+    its key; a request sharing that key resumed from another prompt's suffix."""
+
+    def test_restored_state_matches_its_key_after_a_cut(self):
+        # A memory cut to 90 tokens (88 on QSA's grid of 4), and a chunk budget
+        # one short of two pages, as one mixed-in decode row leaves it.
+        for level, cut in itertools.product(
+            (2, 3), (dict(free_kv=90), dict(chunk_tokens=127))
+        ):
+            with self.subTest(level=level, **cut):
+                depths = _cut_prefill_restored_depths(level, **cut)
+                self.assertTrue(depths)
+                self.assertEqual([key for key, _ in depths], [d for _, d in depths])
 
 
 if __name__ == "__main__":
