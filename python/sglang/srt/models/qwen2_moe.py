@@ -796,6 +796,18 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_output = _smallm_router_topk_output(self, hidden_states)
             if topk_output is not None:
                 return self.experts(hidden_states, topk_output)
+            if envs.SGLANG_ROCM_MOE_FUSED_ROUTER.get():
+                from sglang.kernels.ops.moe.qwen38_router_topk import (
+                    clear_presort,
+                    routing_for_block,
+                )
+
+                topk_output = routing_for_block(self, hidden_states)
+                if topk_output is not None:
+                    try:
+                        return self.experts(hidden_states, topk_output)
+                    finally:
+                        clear_presort()
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)

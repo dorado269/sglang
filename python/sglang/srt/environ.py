@@ -1231,6 +1231,15 @@ class Envs:
     SGLANG_AITER_INTREE_GEMM_TUNE = EnvBool(True)
     # TODO(aiter#6030): remove once ROCm/aiter#6030 is in the aiter pin
     SGLANG_AITER_INTREE_MHC_TILE_M16 = EnvBool(True)
+    # Qwen3.8-Flash-Next MoE on gfx1250, steps of <= 256 rows: the router GEMM, the
+    # softmax top-10 and the shared-expert slot in one Gluon kernel (qwen38_router_topk)
+    # instead of three launches. Same ids and BF16 logits as the unfused routing.
+    SGLANG_ROCM_MOE_FUSED_ROUTER = EnvBool(False)
+    # On top of that, the router claims every route's slot in its expert and hands the
+    # rows and counts to aiter, whose quant kernel derives the expert starts: aiter's
+    # route + psum launch is skipped. Needs an aiter with the tp_psum quant prefix,
+    # run with AITER_MOE_FUSED_ROUTE_PSUM_WIDE=1.
+    SGLANG_ROCM_MOE_ROUTER_SLOT_CLAIM = EnvBool(False)
     # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
     # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
     # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint
