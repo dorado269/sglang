@@ -1257,6 +1257,13 @@ class Envs:
     # default: it saves two launches per site, but in the served model the decode
     # step got slower (TPOT 7.05 vs 6.80 ms at 100K C=1 on MI455).
     SGLANG_ROCM_HC_MIX_TWOPASS_FUSED = EnvBool(False)
+    # HC mix sites with <= 384 rows on gfx1250 (hc_per_branch_norm): the per-branch
+    # norm and the mix in the two Gluon kernels of hc_mix_opt, also at 65-384 rows
+    # instead of torch.compile. Takes precedence over the two-pass mix.
+    SGLANG_ROCM_HC_MIX_GLUON = EnvBool(False)
+    # On top of that, defer each combine with <= 128 rows into the next site's Gluon
+    # mix: 2-3 launches per site instead of 5.
+    SGLANG_ROCM_HC_COMBINE_DEFER = EnvBool(False)
     # HC mix sites with >= 2048 rows on HIP: a BLAS down projection and a Triton up
     # projection with the gate in its epilogue, instead of torch.compile.
     SGLANG_HIP_HC_MIX_PREFILL = EnvBool(True)
