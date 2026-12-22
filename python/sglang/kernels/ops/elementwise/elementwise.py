@@ -1,3 +1,7 @@
+import contextlib
+import contextvars
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -5,9 +9,31 @@ from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
 _is_hip = is_hip()
+# Inside per_token_fp8_gate_output, fused_sigmoid_mul attaches the per-token FP8 copy of
+# its output under this attribute; take_per_token_fp8 removes it.
+_PER_TOKEN_FP8_ATTR = "_sglang_per_token_fp8"
+_attach_per_token_fp8 = contextvars.ContextVar("attach_per_token_fp8", default=False)
+
+
+@functools.lru_cache(maxsize=1)
+def _is_e4m3fn_rocm() -> bool:
+    # ROCm archs whose FP8 is float8_e4m3fn (the type and the 448 bound the quant uses).
+    return _is_hip and (is_gfx95_supported() or is_gfx1250_supported())
+
+
+@contextlib.contextmanager
+def per_token_fp8_gate_output():
+    """Inside, fused_sigmoid_mul also writes the per-token FP8 copy of its BF16 output
+    and attaches it (take_per_token_fp8), for a caller whose next GEMM takes a per-token
+    FP8 input: the gated attention output feeding an FP8 o_proj."""
+    token = _attach_per_token_fp8.set(True)
+    try:
+        yield
+    finally:
+        _attach_per_token_fp8.reset(token)
 
 
 @triton.jit
@@ -25,6 +51,7 @@ def _fused_sigmoid_mul_kernel(
     QUANT: tl.constexpr = False,
     ROUND_SIGMOID: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
+    STORE_OUT: tl.constexpr = False,  # with QUANT: also store the unquantized output
 ):
     """Fuse sigmoid(gate) * attn_output into a single kernel."""
     if USE_PDL:
@@ -52,6 +79,8 @@ def _fused_sigmoid_mul_kernel(
         y_q = tl.clamp(y * (1.0 / y_s), -448.0, 448.0).to(q_ptr.dtype.element_ty)
         tl.store(q_ptr + attn_off, y_q, mask=mask)
         tl.store(s_ptr + pid_row, y_s)
+        if STORE_OUT:
+            tl.store(output_ptr + attn_off, result, mask=mask)
     else:
         tl.store(output_ptr + attn_off, result, mask=mask)
 
@@ -104,17 +133,32 @@ def fused_sigmoid_mul(
         gate_stride_head = hidden_dim
 
     if attn_output.dtype == torch.float8_e4m3fn:
-        assert not quant
+        # quant=True rounds through gate.dtype (out's element type), as the
+        # unquantized result followed by the per-token quant would.
         out = torch.empty_like(attn_output, dtype=gate.dtype)
     else:
         out = attn_output if inplace else torch.empty_like(attn_output)
     block_h = 1024 if guard_or_true(num_tokens < 1024) else 2048
     kwargs = {}
-    if quant:  # one block per row; returns per-token FP8 (q, scale [T, 1])
+    # Inside per_token_fp8_gate_output (a caller whose attention backend applies the gate
+    # and whose o_proj takes per-token FP8), also write the per-token FP8 copy of the bf16
+    # output and attach it; the o_proj then takes it (take_per_token_fp8) instead of
+    # quantizing.
+    attach = (
+        not quant
+        and _attach_per_token_fp8.get()
+        and _is_e4m3fn_rocm()
+        and attn_output.is_cuda
+        and out.ndim == 2
+        and out.dtype == torch.bfloat16
+        and hidden_dim <= 8192
+        and not torch.compiler.is_compiling()
+    )
+    if quant or attach:  # one block per row; per-token FP8 (q, scale [T, 1])
         block_h = triton.next_power_of_2(hidden_dim)
-        q = torch.empty_like(attn_output, dtype=torch.float8_e4m3fn)
+        q = torch.empty(out.shape, dtype=torch.float8_e4m3fn, device=out.device)
         s = torch.empty((num_tokens, 1), dtype=torch.float32, device=q.device)
-        kwargs = {"q_ptr": q, "s_ptr": s, "QUANT": True}
+        kwargs = {"q_ptr": q, "s_ptr": s, "QUANT": True, "STORE_OUT": attach}
     grid = (num_tokens, triton.cdiv(hidden_dim, block_h))
     use_pdl = is_arch_support_pdl()
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
@@ -133,7 +177,18 @@ def fused_sigmoid_mul(
         **kwargs,
         **pdl_kwargs,
     )
+    if attach:
+        setattr(out, _PER_TOKEN_FP8_ATTR, (q, s))
+    elif out is attn_output and not torch.compiler.is_compiling():
+        # inplace=True returns the caller's tensor: never leave a stale copy on it.
+        out.__dict__.pop(_PER_TOKEN_FP8_ATTR, None)
     return (q, s) if quant else out
+
+
+def take_per_token_fp8(t: torch.Tensor):
+    """The per-token FP8 copy (q [T, H] float8_e4m3fn, scale [T, 1] fp32) that
+    fused_sigmoid_mul attached to its output ``t``, or None; removes it from ``t``."""
+    return t.__dict__.pop(_PER_TOKEN_FP8_ATTR, None)
 
 
 @triton.jit

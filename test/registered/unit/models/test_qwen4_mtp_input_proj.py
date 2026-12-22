@@ -1,0 +1,119 @@
+"""Qwen4 MTP draft input (both paths taken on gfx1250): mtp_fused_norm_linear against an
+fp32 reference of the unfused sequence (two GemmaRMSNorm, fc_embedding, fc_hidden,
+broadcast add), and the embedding row gather against F.embedding."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from sglang.srt.models.qwen4_exp_mtp import (
+    _embed_rows,
+    mtp_fused_norm_linear,
+    mtp_fused_norm_linear_supported,
+)
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+
+register_cuda_ci(est_time=20, suite="stage-b-test-1-gpu-small")
+register_amd_ci(est_time=20, suite="nightly-test-1-gpu-amd-mi35x", nightly=True)
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+H, HC, EPS = 2560, 4, 1e-6
+
+
+def _gemma_rms(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    x = x.float()
+    return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS) * (1.0 + w.float())
+
+
+def _weights(seed: int):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    ge = (torch.randn(H, device="cuda", generator=g) * 0.1).bfloat16()
+    # the hidden norm spans all HC streams of a token: its weight has HC * H entries
+    gh = (torch.randn(HC * H, device="cuda", generator=g) * 0.1).bfloat16()
+    we = (torch.randn(H, H, device="cuda", generator=g) * H**-0.5).bfloat16()
+    wh = (torch.randn(H, H, device="cuda", generator=g) * H**-0.5).bfloat16()
+    return ge, gh, we, wh
+
+
+@pytest.mark.parametrize("t", [1, 2, 4, 8, 16, 24, 40, 96])
+def test_fused_input_proj_matches_reference(t: int) -> None:
+    assert mtp_fused_norm_linear_supported(H, HC, t, torch.bfloat16)
+    ge, gh, we, wh = _weights(0)
+    g = torch.Generator(device="cuda").manual_seed(t)
+    xe = torch.randn(t, H, device="cuda", generator=g).bfloat16()
+    xh = torch.randn(t, HC * H, device="cuda", generator=g).bfloat16()
+
+    ref_e = _gemma_rms(xe, ge) @ we.float().t()
+    ref_h = _gemma_rms(xh, gh).view(t * HC, H) @ wh.float().t()
+    ref = (ref_h.view(t, HC, H) + ref_e[:, None, :]).view(t, HC * H)
+
+    # the unfused bf16 path, for the error budget
+    old_e = F.linear(_gemma_rms(xe, ge).bfloat16(), we)
+    old_h = F.linear(_gemma_rms(xh, gh).bfloat16().view(t * HC, H), wh)
+    old = (old_h.view(t, HC, H) + old_e[:, None, :]).view(t, HC * H)
+
+    out = mtp_fused_norm_linear(xe, xh, ge, gh, we, wh, EPS, EPS, HC)
+    scale = ref.square().mean().sqrt()
+    err_new = ((out.float() - ref).abs().max() / scale).item()
+    err_old = ((old.float() - ref).abs().max() / scale).item()
+    assert err_new <= 1.25 * err_old + 1e-3, (err_new, err_old)
+
+
+def test_fused_input_proj_rejects_wrong_weight_shapes() -> None:
+    ge, gh, we, wh = _weights(0)
+    xe = torch.randn(4, H, device="cuda").bfloat16()
+    xh = torch.randn(4, HC * H, device="cuda").bfloat16()
+    with pytest.raises(AssertionError):
+        mtp_fused_norm_linear(xe, xh, ge, gh[:H], we, wh, EPS, EPS, HC)
+
+
+def test_fused_input_proj_shape_guard() -> None:
+    assert not mtp_fused_norm_linear_supported(2560 + 64, HC, 4, torch.bfloat16)
+    assert not mtp_fused_norm_linear_supported(H, 3, 4, torch.bfloat16)
+    assert not mtp_fused_norm_linear_supported(H, HC, 4, torch.float32)
+    assert not mtp_fused_norm_linear_supported(H, HC, 97, torch.bfloat16)
+
+
+def test_fused_input_proj_counters_per_stream_and_graph_replay() -> None:
+    # split-K at every row count: the tile counters are reused by the next launch.
+    from sglang.srt.models import qwen4_exp_mtp as m
+
+    ge, gh, we, wh = _weights(0)
+    g = torch.Generator(device="cuda").manual_seed(7)
+    xe = torch.randn(4, H, device="cuda", generator=g).bfloat16()
+    xh = torch.randn(4, HC * H, device="cuda", generator=g).bfloat16()
+    args = (xe, xh, ge, gh, we, wh, EPS, EPS, HC)
+    device = xe.device
+    first = m._mtp_fused_counters(device)
+    eager = mtp_fused_norm_linear(*args)
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side):
+        assert m._mtp_fused_counters(device).data_ptr() != first.data_ptr()
+        assert torch.equal(mtp_fused_norm_linear(*args), eager)
+    torch.cuda.current_stream().wait_stream(side)
+    # A capture on a stream without counters takes the device's first set.
+    graph, capture = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+    with torch.cuda.graph(graph, stream=capture):
+        assert m._mtp_fused_counters(device).data_ptr() == first.data_ptr()
+        out = mtp_fused_norm_linear(*args)
+    for _ in range(3):
+        graph.replay()
+        assert torch.equal(out, eager)
+    assert not first.any()
+
+
+@pytest.mark.parametrize("n", [1, 4, 16, 48])
+def test_embed_gather_matches_embedding(n: int) -> None:
+    g = torch.Generator(device="cuda").manual_seed(n)
+    table = torch.randn(4096, H, device="cuda", generator=g).bfloat16()
+    ids = torch.randint(0, 4096, (n,), device="cuda", generator=g)
+    assert torch.equal(_embed_rows(table, ids), F.embedding(ids, table))
+
+
+def test_embed_gather_out_of_range_ids_give_zeros() -> None:
+    table = torch.randn(64, H, device="cuda").bfloat16()
+    ids = torch.tensor([3, -1, 64, 10**6, 5], device="cuda")
+    out = _embed_rows(table, ids)
+    assert torch.equal(out[0], table[3]) and torch.equal(out[4], table[5])
+    assert not out[1:4].any()

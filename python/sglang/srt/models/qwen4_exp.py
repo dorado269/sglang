@@ -16,7 +16,11 @@ import triton
 import triton.language as tl
 from torch import nn
 
-from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.ops.elementwise.elementwise import (
+    fused_sigmoid_mul,
+    per_token_fp8_gate_output,
+    take_per_token_fp8,
+)
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
 from sglang.srt.configs.qwen4_exp import (
     QWEN4_MODEL_TYPES,
@@ -79,6 +83,10 @@ from sglang.srt.layers.ple_host_table import (
     make_ple_file_rss_trimmer,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8_utils import (
+    apply_per_token_fp8_linear,
+    per_token_fp8_linear_applies,
+)
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedEmbeddingMethod,
@@ -2351,7 +2359,19 @@ class Qwen4ExpAttentionDecoderLayer(
         if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
             attention_kwargs["output_gate"] = gate
             gate = None
-        attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
+        # When the attention backend applies the gate and o_proj takes per-token FP8, its
+        # gate kernel also writes the FP8 copy of the gated output for o_proj to take.
+        fp8_gate_output = "output_gate" in attention_kwargs and (
+            per_token_fp8_linear_applies(self.o_proj)
+        )
+        with per_token_fp8_gate_output() if fp8_gate_output else nullcontext():
+            attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
+        if fp8_gate_output:
+            fp8 = take_per_token_fp8(attn_output)
+            if fp8 is not None:
+                return apply_per_token_fp8_linear(
+                    *fp8, self.o_proj, output_dtype=attn_output.dtype
+                )
         if gate is not None:
             if attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the

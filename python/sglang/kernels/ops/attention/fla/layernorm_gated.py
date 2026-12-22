@@ -137,13 +137,18 @@ def _layer_norm_fwd_1pass_kernel(
     Q=None,
     S=None,
     QUANT: tl.constexpr = False,
+    # > 0: a block holds QUANT_ROWS rows (one token) padded to ROWS_PER_BLOCK.
+    QUANT_ROWS: tl.constexpr = 0,
 ):
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
 
     # Map the program id to the starting row of X and Y it should compute.
     # int64: rows * stride overflows int32.
-    row_start = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK
+    if QUANT_ROWS > 0:
+        row_start = tl.program_id(0).to(tl.int64) * QUANT_ROWS
+    else:
+        row_start = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK
     group = tl.program_id(1)
 
     # Create 2D tile: [ROWS_PER_BLOCK, BLOCK_N]
@@ -159,7 +164,11 @@ def _layer_norm_fwd_1pass_kernel(
     Y_base = Y + rows[:, None] * stride_y_row + col_offsets
 
     # Create mask for valid rows and columns
-    row_mask = rows[:, None] < M
+    if QUANT_ROWS > 0:
+        row_ok = (rows < M) & (tl.arange(0, ROWS_PER_BLOCK) < QUANT_ROWS)
+    else:
+        row_ok = rows < M
+    row_mask = row_ok[:, None]
     col_mask = cols[None, :] < N
     mask = row_mask & col_mask
 
@@ -185,8 +194,7 @@ def _layer_norm_fwd_1pass_kernel(
         mean = tl.sum(x, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
         # Store mean for each row
         mean_offsets = group * M + rows
-        mean_mask = rows < M
-        tl.store(Mean + mean_offsets, mean, mask=mean_mask)
+        tl.store(Mean + mean_offsets, mean, mask=row_ok)
         # Broadcast mean back to 2D for subtraction
         xbar = tl.where(mask, x - mean[:, None], 0.0)
         var = tl.sum(xbar * xbar, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
@@ -199,8 +207,7 @@ def _layer_norm_fwd_1pass_kernel(
 
     # Store rstd for each row
     rstd_offsets = group * M + rows
-    rstd_mask = rows < M
-    tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
+    tl.store(Rstd + rstd_offsets, rstd, mask=row_ok)
 
     # Load weights and biases (broadcast across rows)
     w_offsets = cols + group * N
@@ -335,8 +342,13 @@ def _layer_norm_fwd(
         )
         s = torch.empty((M // quant_heads, 1), dtype=torch.float32, device=x.device)
         quant = {"Q": q, "S": s, "QUANT": True}
+        if quant_heads & (quant_heads - 1):
+            rows_per_block = next_power_of_2(quant_heads)
+            # 4 warps per token block measured fastest on MI455X (2/8/16 slower).
+            num_warps = 4
+            quant["QUANT_ROWS"] = quant_heads
     # Update grid to use rows_per_block
-    grid = (cdiv(M, rows_per_block), ngroups)
+    grid = (cdiv(M, quant_heads or rows_per_block), ngroups)
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
     # Workaround for PyTorch <= 2.12: torch.xpu.device is not Dynamo-compatible
     # in that release — it creates a DynamoConfigPatchProxy that

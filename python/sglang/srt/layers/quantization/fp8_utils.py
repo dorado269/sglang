@@ -3728,6 +3728,55 @@ def apply_fp8_linear(
     )
 
 
+def per_token_fp8_linear_applies(linear: torch.nn.Module) -> bool:
+    """Whether a producer may hand ``linear`` its input as a per-token FP8 (q, scale)
+    pair for ``apply_per_token_fp8_linear``: Quark per-channel FP8 weights with dynamic
+    per-token input, no bias, unsharded input (TP1), on gfx1250 with aiter (where the
+    producers of that input were validated)."""
+    from sglang.srt.layers.quantization.quark.schemes.quark_w8a8_fp8 import QuarkW8A8Fp8
+    from sglang.srt.runtime_context import get_forward
+
+    scheme = getattr(linear, "scheme", None)
+    return (
+        _is_hip
+        and not _is_fp8_fnuz
+        and _is_gfx1250_supported
+        and use_aiter()
+        and isinstance(scheme, QuarkW8A8Fp8)
+        and scheme.per_token
+        and scheme.weight_qscheme == "per_channel"
+        and getattr(linear, "input_scale", None) is None
+        and getattr(linear, "weight_scale", None) is not None
+        and linear.bias is None
+        and getattr(linear, "input_size_per_partition", None)
+        == getattr(linear, "input_size", None)
+        and not getattr(linear, "use_decode_attn_tp", False)
+        and not torch.compiler.is_compiling()
+        and not get_forward().sp_active
+    )
+
+
+def apply_per_token_fp8_linear(
+    q: torch.Tensor,
+    scale: torch.Tensor,
+    linear: torch.nn.Module,
+    *,
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """``linear`` on an input that is already per-token FP8: q [T, K] float8_e4m3fn and
+    scale [T, 1] fp32 (see ``per_token_fp8_linear_applies``). The FP8 input carries no
+    activation dtype, so ``output_dtype`` is the model's."""
+    return apply_fp8_linear(
+        q,
+        linear.weight,
+        linear.weight_scale,
+        input_scale=scale,
+        cutlass_fp8_supported=linear.scheme.cutlass_fp8_supported,
+        use_per_token_if_dynamic=True,
+        pre_quant_output_dtype=output_dtype,
+    )
+
+
 def can_auto_enable_marlin_fp8() -> bool:
     try:
         major, minor = get_device_capability()
