@@ -1033,6 +1033,14 @@ class Envs:
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)
+    # The part of --hicache-size, in GB, that holds Mamba states on a hybrid model;
+    # the rest holds KV. Unset: the split follows the device pools' bytes.
+    SGLANG_HICACHE_MAMBA_SIZE_GB = EnvFloat(None)
+    # Copy the Mamba side-state rows (PLE short-conv window, N-gram history) with the
+    # Mamba transfer kernel on ROCm as on CUDA, and upload CPU backup host indices
+    # through pinned memory, so neither leg of a Mamba host transfer waits on the
+    # host for the stream. Off keeps the blocking index_select + .to() copy on ROCm.
+    SGLANG_OPT_MAMBA_SLOT_STATE_TRANSFER_KERNEL = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
@@ -2254,6 +2262,14 @@ class Envs:
     # still writes. Requires --enable-hierarchical-cache. Off keeps the
     # donated GPU slot and the previous ratio.
     SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT = EnvBool(False)
+    # With SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT: log the host-only checkpoint copy,
+    # park, reap and host-wait counters once a minute ("[mamba-host-only]" lines).
+    SGLANG_LOG_MAMBA_HOST_ONLY_STATS = EnvBool(False)
+    # A match on a host Mamba state (host-only, or demoted from the device) moves it
+    # to the host LRU's MRU end, and re-inserting a held state refreshes its entry
+    # (the LRU part of upstream sgl-project/sglang#56511). Off keeps insertion order
+    # for host Mamba eviction.
+    SGLANG_OPT_MAMBA_HOST_LRU_REFRESH = EnvBool(False)
 
     # ===================================================================
     # CUDA graphs and execution buffers

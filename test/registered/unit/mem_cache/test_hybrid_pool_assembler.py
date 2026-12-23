@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -180,6 +181,24 @@ class TestBlockGroupPrefetch(CustomTestCase):
             0
         ]
         self.assertEqual(freed.host_indices.tolist(), list(range(32, 64)))
+
+
+class TestHicacheMambaShare(CustomTestCase):
+    def test_share_must_lie_inside_the_hicache_size(self):
+        """SGLANG_HICACHE_MAMBA_SIZE_GB pins the Mamba part of --hicache-size; a
+        share that leaves KV or Mamba no host memory is rejected at startup."""
+        pinned = hybrid_pool_assembler._pinned_mamba_host_gb
+        with envs.SGLANG_HICACHE_MAMBA_SIZE_GB.override(None):
+            self.assertIsNone(pinned(450))
+        with envs.SGLANG_HICACHE_MAMBA_SIZE_GB.override(110):
+            self.assertEqual(pinned(450), 110.0)
+        for share in (0, 450, 500):
+            with (
+                self.subTest(share=share),
+                envs.SGLANG_HICACHE_MAMBA_SIZE_GB.override(share),
+                self.assertRaisesRegex(ValueError, "must lie in"),
+            ):
+                pinned(450)
 
 
 class TestDeepSeekV4SWAPageLayout(CustomTestCase):
