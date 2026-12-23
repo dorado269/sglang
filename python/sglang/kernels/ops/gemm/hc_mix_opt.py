@@ -29,6 +29,9 @@ BF16 before the GEMM instead of ``h * rstd * (1 + w)``.
 
 from __future__ import annotations
 
+import importlib
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
@@ -244,6 +247,16 @@ def _holds_combine(rows: int, hs: int, r: int, ni: int, c: dict) -> bool:
     return triton.cdiv(r, block_n) + (1 if ni else 0) >= hs // spb // c["BK"]
 
 
+@lru_cache(maxsize=1)
+def gfx1250_gluon_available() -> bool:
+    """Whether this Triton has the Gluon backend the gfx1250 kernels are written for."""
+    try:
+        importlib.import_module("triton.experimental.gluon.language.amd.cdna5")
+    except ImportError:
+        return False
+    return True
+
+
 def hc_mix_opt_supported(
     x: torch.Tensor,
     w_down: torch.Tensor,
@@ -286,6 +299,7 @@ def hc_mix_opt_supported(
                 and hc <= min(block_n for _, _, block_n, _ in _CFG["DOWN_TILES"])
             )
         )
+        and gfx1250_gluon_available()
     )
 
 

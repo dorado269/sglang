@@ -1238,8 +1238,9 @@ class Envs:
     # default: it saves two launches per site, but in the served model the decode
     # step got slower (TPOT 7.05 vs 6.80 ms at 100K C=1 on MI455).
     SGLANG_ROCM_HC_MIX_TWOPASS_FUSED = EnvBool(False)
-    # HC mix sites with >= 2048 rows on HIP (gfx1250: > 384): a BLAS down projection and
-    # an up projection with the gate in its epilogue, instead of torch.compile.
+    # HC mix sites at prefill row counts on HIP, instead of torch.compile: from 2048 rows a
+    # BLAS down projection and a Triton up projection with the gate in its epilogue; on
+    # gfx1250 above 384 rows hc_mix_opt_prefill.
     SGLANG_HIP_HC_MIX_PREFILL = EnvBool(True)
     # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
     # insertion. Requires an AITER build with the fp8_e4m3_unit cache contract.

@@ -70,6 +70,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
     is_gfx95_supported,
+    is_gfx1250_supported,
     is_hip,
     is_npu,
     is_sm90_supported,
@@ -149,6 +150,17 @@ def _extend_token_to_batch_idx(
         extend_seq_lens.to(torch.long),
         output_size=output_size,
     )
+
+
+def _last_row_of_each_request(row_to_req: torch.Tensor, requests: int) -> torch.Tensor:
+    """The last row of each request, -1 for a request without rows. ``row_to_req`` is
+    non-decreasing (_extend_token_to_batch_idx). A scatter-max gives the same, but there
+    all rows of a request contend for its slot."""
+    ids = torch.arange(requests, device=row_to_req.device, dtype=row_to_req.dtype)
+    if row_to_req.shape[0] == 0:
+        return torch.full_like(ids, -1, dtype=torch.long)
+    last = torch.searchsorted(row_to_req, ids, right=True) - 1
+    return torch.where(row_to_req[last.clamp(min=0)] == ids, last, -1)
 
 
 @lru_cache(maxsize=1)
@@ -1531,12 +1543,17 @@ class QwenSparseAttnBackend(AttentionBackend):
             return
         state = self._mtp_shared_sparse_indices
         num_rows = topk_indices.shape[0]
-        row_to_req = metadata.get_token_to_batch_idx()[:num_rows].long()
-        # Each request's last row by scatter-max: nonzero() would read its size back
-        # (a stream sync); requests with no rows write the trash row.
-        last_row = torch.full_like(metadata.req_pool_indices, -1, dtype=torch.long)
-        rows = torch.arange(row_to_req.numel(), device=row_to_req.device)
-        last_row.scatter_reduce_(0, row_to_req, rows, "amax")
+        # nonzero() would read its size back (a stream sync); requests with no rows
+        # write the trash row.
+        row_to_req = metadata.get_token_to_batch_idx()[:num_rows]
+        if is_gfx1250_supported():
+            last_row = _last_row_of_each_request(
+                row_to_req, metadata.req_pool_indices.numel()
+            )
+        else:
+            last_row = torch.full_like(metadata.req_pool_indices, -1, dtype=torch.long)
+            rows = torch.arange(row_to_req.numel(), device=row_to_req.device)
+            last_row.scatter_reduce_(0, row_to_req.long(), rows, "amax")
         anchor_rows = last_row.clamp(min=0)
         req_rows = torch.where(
             last_row >= 0, metadata.req_pool_indices.long(), state.trash_row

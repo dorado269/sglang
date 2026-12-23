@@ -891,25 +891,27 @@ def _resolve_prefill_slots(
     slot_table,
     slot_rows,
     topk,
+    width,
     si_m,
     ss_m,
     st_m,
     BLOCK: tl.constexpr,
 ):
     """``slots[row, j] = slot_table[entry % slot_rows, indices[row, j]]``, -1
-    where the index is; one program per query row of an entry."""
+    where the index is and from ``topk`` to ``width``; one program per query row
+    of an entry."""
     entry = tl.program_id(1)
     q_start = tl.load(cu_q + entry)
     row = q_start + tl.program_id(0)
     if row >= tl.load(cu_q + entry + 1):
         return
     row = row.to(tl.int64)
-    cols = tl.arange(0, BLOCK)
-    token = tl.load(indices + row * si_m + cols, mask=cols < topk, other=-1)
-    valid = token >= 0
     table_row = slot_table + (entry % slot_rows).to(tl.int64) * st_m
-    slot = tl.load(table_row + token, mask=valid, other=-1)
-    tl.store(slots + row * ss_m + cols, slot, mask=cols < topk)
+    for start in range(0, width, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        token = tl.load(indices + row * si_m + cols, mask=cols < topk, other=-1)
+        slot = tl.load(table_row + token, mask=token >= 0, other=-1)
+        tl.store(slots + row * ss_m + cols, slot, mask=cols < width)
 
 
 @functools.lru_cache(maxsize=None)
@@ -921,10 +923,17 @@ def _sparse_prefill_tdm_module():
     return sparse_prefill_tdm
 
 
+# From this many rows the TDM kernel is at least as fast as the table's tile, BLOCK_N 32
+# above 128 rows, whose result it reproduces bit for bit.
+_TDM_MIN_ROWS = 256
+
+
 def _use_sparse_prefill_tdm(q, k_cache, v_cache, out, slots) -> bool:
-    # Above 512 rows the gfx1250 tile is BLOCK_N 32, whose result the TDM kernel
-    # reproduces bit for bit; smaller batches keep the table's tiles.
-    if not _is_gfx1250() or q.shape[0] <= 512 or is_batch_invariant_mode_enabled():
+    if (
+        not _is_gfx1250()
+        or q.shape[0] < _TDM_MIN_ROWS
+        or is_batch_invariant_mode_enabled()
+    ):
         return False
     tdm = _sparse_prefill_tdm_module()
     return tdm is not None and tdm.sparse_prefill_tdm_supported(
@@ -963,7 +972,12 @@ def sparse_gqa_paged_prefill_triton(
     topk = indices.shape[-1]
     assert indices.ndim == 2 and indices.stride(-1) == 1
     assert slot_table.stride(-1) == 1
-    slots = torch.empty((total_q, topk), dtype=slot_table.dtype, device=indices.device)
+    # For the TDM kernel's batches: rows of slots padded to its tiles, looked up in
+    # tiles shorter than a row.
+    width, block = topk, triton.next_power_of_2(topk)
+    if _is_gfx1250() and total_q >= _TDM_MIN_ROWS:
+        width, block = triton.cdiv(topk, 32) * 32, min(block, 1024)
+    slots = torch.empty((total_q, width), dtype=slot_table.dtype, device=indices.device)
     _resolve_prefill_slots[(max_q, num_entries)](
         indices,
         slots,
@@ -971,10 +985,11 @@ def sparse_gqa_paged_prefill_triton(
         slot_table,
         slot_table.shape[0],
         topk,
+        width,
         indices.stride(0),
         slots.stride(0),
         slot_table.stride(0),
-        BLOCK=triton.next_power_of_2(topk),
+        BLOCK=block,
         num_warps=4,
     )
     if _use_sparse_prefill_tdm(q, k_cache, v_cache, out, slots):

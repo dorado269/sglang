@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import round_bf16_to_fp32
+from sglang.srt.utils import is_gfx1250_supported
 
 _QWEN4_MAX_SHORT_CONV_STATE_LEN = 16
 
@@ -252,7 +253,7 @@ def can_fuse_qwen4_varlen_conv(
     token_offsets,
     dilation,
 ):
-    """Return whether ordinary PLE prefill can use the packed CUDA path."""
+    """Return whether ordinary PLE prefill can use the packed path."""
 
     requests = state_indices.shape[0] if state_indices.ndim == 1 else -1
     return (
@@ -351,7 +352,7 @@ def fused_qwen4_varlen_conv(
         raise ValueError("invalid Qwen4 packed-varlen track metadata")
 
     output = torch.empty_like(x)
-    block_channels = 128
+    block_channels = 512 if is_gfx1250_supported() else 128
     if x.shape[0]:
         _qwen4_varlen_conv_kernel[
             (x.shape[0], triton.cdiv(x.shape[1], block_channels))

@@ -22,6 +22,15 @@ _WAVES_PER_EU = 2
 
 
 @gluon.jit
+def _mark_invalid(rows, num_slots):
+    """``rows`` with -1 replaced by the out-of-bounds row, and their minimum before."""
+    lowest = gl.min(rows, 0)
+    if lowest < 0:
+        rows = gl.where(rows >= 0, rows, num_slots)
+    return rows, lowest
+
+
+@gluon.jit
 def _sparse_prefill_tdm_kernel(
     q_ptr,
     k_ptr,
@@ -48,6 +57,7 @@ def _sparse_prefill_tdm_kernel(
     BLOCK_N: gl.constexpr,
     HEAD_DIM: gl.constexpr,
     NUM_STAGES: gl.constexpr,
+    TILES: gl.constexpr,
 ):
     qk_layout: gl.constexpr = gl.amd.AMDWMMALayout(
         3, transposed=True, warp_bases=[], instr_shape=[16, 16, 32]
@@ -121,17 +131,20 @@ def _sparse_prefill_tdm_kernel(
 
         idx_row = slots_ptr + query * ss_m
         offs_g = gl.arange(0, BLOCK_N, layout=idx_layout)
-        # Tiles past the row's last are issued too, all rows out of bounds (no
-        # memory read), so every iteration has the same number of TDM ops in
-        # flight for async_wait to count.
+        # Gathers are issued past the row's last tile too, so that every iteration
+        # has the same number of TDM ops in flight for async_wait to count: tiles
+        # without a valid slot (no memory read), or the slots' last tile again.
+        # lowest: the smallest slot of the tile computed next. One value is kept, for one
+        # tile ahead; another ring depth needs one per tile on its way.
+        gl.static_assert(NUM_STAGES == 2, "lowest is kept for one tile ahead")
+        lowest = 0
         for s in gl.static_range(NUM_STAGES - 1):
-            cols = s * BLOCK_N + offs_g
-            tok = cdna5.buffer_load(
-                idx_row, cols, mask=(cols < topk) & (s < n_tiles), other=-1
-            )
-            rows = gl.where(tok >= 0, tok, num_slots)
+            rows = gl.load(idx_row + min(s, TILES - 1) * BLOCK_N + offs_g)
+            rows, lowest = _mark_invalid(rows, num_slots)
             cdna5.tdm.async_gather(k_desc, rows, k_buf.index(s))
             cdna5.tdm.async_gather(v_desc, rows, v_buf.index(s))
+        # The slots of a tile are loaded one tile before its gathers need them.
+        rows = gl.load(idx_row + min(NUM_STAGES - 1, TILES - 1) * BLOCK_N + offs_g)
 
         m_i = gl.full(
             [BLOCK_M], float("-inf"), gl.float32, layout=gl.SliceLayout(1, qk_layout)
@@ -142,40 +155,47 @@ def _sparse_prefill_tdm_kernel(
         for t in range(0, n_tiles):
             # Refills the buffer of tile t - 1, whose LDS reads this wave has
             # finished.
-            nxt = t + NUM_STAGES - 1
-            cols = nxt * BLOCK_N + offs_g
-            tok = cdna5.buffer_load(
-                idx_row, cols, mask=(cols < topk) & (nxt < n_tiles), other=-1
-            )
-            rows = gl.where(tok >= 0, tok, num_slots)
-            buf = nxt % NUM_STAGES
+            buf = (t + NUM_STAGES - 1) % NUM_STAGES
+            rows, next_lowest = _mark_invalid(rows, num_slots)
             cdna5.tdm.async_gather(k_desc, rows, k_buf.index(buf))
             cdna5.tdm.async_gather(v_desc, rows, v_buf.index(buf))
+            ahead = gl.minimum(t + NUM_STAGES, TILES - 1)
+            rows = gl.load(idx_row + ahead * BLOCK_N + offs_g)
 
-            ccols = t * BLOCK_N + offs_c
-            valid = cdna5.buffer_load(idx_row, ccols, mask=ccols < topk, other=-1) >= 0
             cur = t % NUM_STAGES
             cdna5.tdm.async_wait(2 * (NUM_STAGES - 1))
             k = k_buf.index(cur).permute([1, 0]).load(layout=k_layout).to(q.dtype)
             scores = cdna5.wmma(
                 q, k, gl.zeros([BLOCK_M, BLOCK_N], gl.float32, layout=qk_layout)
             )
-            scores = gl.where(valid[None, :], scores, float("-inf"))
+            if lowest < 0:
+                valid = gl.load(idx_row + t * BLOCK_N + offs_c) >= 0
+                scores = gl.where(valid[None, :], scores, float("-inf"))
+            lowest = next_lowest
             next_max = gl.maximum(m_i, gl.max(scores, 1))
-            alpha = gl.exp2(m_i - next_max)
+            # Read ahead of the exponentials, which do not wait for it.
+            v = v_buf.index(cur).load(layout=v_layout)
             p = gl.exp2(scores - next_max[:, None])
-            alpha_pv = gl.convert_layout(alpha, gl.SliceLayout(1, pv_layout))
-            v = v_buf.index(cur).load(layout=v_layout).to(q.dtype)
+            p_sum = gl.convert_layout(gl.sum(p, 1), gl.SliceLayout(1, pv_layout))
+            # Rescaling by exp2(0) changes no bit: skip it while no maximum moves.
+            if gl.max(next_max - m_i, 0) > 0.0:
+                alpha = gl.exp2(m_i - next_max)
+                alpha_pv = gl.convert_layout(alpha, gl.SliceLayout(1, pv_layout))
+                acc = acc * alpha_pv[:, None]
+                # Fused, as the Triton kernel's multiply and add are.
+                l_i = gl.fma(l_i, alpha_pv, p_sum)
+            else:
+                l_i = l_i + p_sum
             pb = gl.convert_layout(p.to(q.dtype), p_layout)
-            acc = cdna5.wmma(pb, v, acc * alpha_pv[:, None])
-            l_i = l_i * alpha_pv + gl.convert_layout(
-                gl.sum(p, 1), gl.SliceLayout(1, pv_layout)
-            )
+            acc = cdna5.wmma(pb, v.to(q.dtype), acc)
             m_i = next_max
         # No TDM write may land in LDS after the program ends.
         cdna5.tdm.async_wait(0)
 
-        out = acc / l_i[:, None]
+        # acc / l_i, correctly rounded without the full division: l_i is in [1, topk].
+        inverse = gl.fdiv(1.0, l_i)[:, None]
+        out = acc * inverse
+        out = gl.fma(gl.fma(-out, l_i[:, None], acc), inverse, out)
         offs_ho = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, pv_layout))
         offs_do = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, pv_layout))
         o_offs = (
@@ -210,6 +230,8 @@ def sparse_prefill_tdm_supported(q, k_cache, v_cache, out, slots) -> bool:
         and out.shape == q.shape
         and out.dtype == q.dtype
         and slots.shape[0] == total_q
+        # Whole tiles of slots are read.
+        and slots.shape[1] % _BLOCK_N == 0
         and q.stride(2) == 1
         and k_cache.stride(2) == 1
         and v_cache.stride(2) == 1
@@ -251,6 +273,7 @@ def sparse_prefill_tdm(q, k_cache, v_cache, out, slots, cu_q, kv_lens, scale, *,
         BLOCK_N=_BLOCK_N,
         HEAD_DIM=head_dim,
         NUM_STAGES=_NUM_STAGES,
+        TILES=slots.shape[1] // _BLOCK_N,
         num_warps=1,
         waves_per_eu=_WAVES_PER_EU,
     )

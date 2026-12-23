@@ -1,3 +1,4 @@
+import contextlib
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +14,7 @@ from sglang.kernels.ops.attention.fla.chunk import (
 from sglang.kernels.ops.attention.fla.chunk_delta_h import (
     chunk_gated_delta_rule_fwd_h as triton_chunk_gated_delta_rule_fwd_h,
 )
+from sglang.kernels.ops.attention.fla.chunk_fwd import chunk_gated_delta_rule_fwd_intra
 from sglang.kernels.ops.attention.fla.chunk_intra import chunk_kda_fwd_intra
 from sglang.kernels.ops.attention.fla.cumsum import chunk_local_cumsum
 from sglang.kernels.ops.attention.fla.fused_recurrent import (
@@ -255,6 +257,119 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
         generic = error(False)
         self.assertLess(generic, 1e-2)
         self.assertLess(error(True), 1.05 * generic)
+
+    @unittest.skipUnless(is_gfx1250_supported(), "kernel for gfx1250")
+    def test_gfx1250_state_recurrence_matches_triton_kernel(self):
+        """The gfx1250 state recurrence returns the bits of the generic kernel: partial
+        chunks, an empty and a stateless sequence, the tracked and the final states."""
+        from sglang.kernels.ops.attention.fla import chunk_delta_h_gfx1250
+
+        device = get_device()
+        Hk, Hv, D = 4, 12, 128
+        for lens in ((1, 64, 0, 127), (700, 0, 65, 1024)):
+            with self.subTest(lens=lens):
+                L, chunks = sum(lens), [-(-n // CHUNK_SIZE) for n in lens]
+                torch.manual_seed(L)
+                k, w, u = (
+                    (torch.randn(1, L, H, D, device=device) * scale).to(torch.bfloat16)
+                    for H, scale in ((Hk, D**-0.5), (Hv, 0.5 * D**-0.5), (Hv, 1.0))
+                )
+                pool = torch.randn(6, Hv, D, D, device=device).to(torch.bfloat16)
+                cu_seqlens = torch.tensor([0, *lens], device=device).cumsum(0)
+                rate = torch.rand(1, L, Hv, device=device)
+                args = dict(
+                    k=k,
+                    w=w,
+                    u=u,
+                    g=chunk_local_cumsum(
+                        -0.05 * rate, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens
+                    ),
+                    initial_state_indices=torch.tensor([4, 0, 2, -1], device=device),
+                    cu_seqlens=cu_seqlens,
+                    chunk_offsets=torch.tensor([0, *chunks], device=device).cumsum(0),
+                    track_chunk_idx=torch.tensor(
+                        [chunks[0] - 1, 0, -1, chunks[3] - 1], device=device
+                    ),
+                )
+
+                def run(new):
+                    state = pool.clone()
+                    track = torch.zeros(4, Hv, D, D, device=device)
+                    supports = chunk_delta_h_gfx1250.supports if new else lambda **_: 0
+                    with (
+                        patch.object(chunk_delta_h_gfx1250, "supports", supports),
+                        patch.object(
+                            chunk_delta_h_gfx1250,
+                            "launch",
+                            wraps=chunk_delta_h_gfx1250.launch,
+                        ) as launch,
+                    ):
+                        h, v_new = triton_chunk_gated_delta_rule_fwd_h(
+                            **args, initial_state=state, track_state=track
+                        )
+                    self.assertEqual(launch.call_count, int(new))
+                    return h, v_new, state, track
+
+                for got, expected in zip(run(True), run(False)):
+                    self.assertTrue(torch.equal(got, expected))
+
+    @unittest.skipUnless(is_gfx1250_supported(), "kernels for gfx1250")
+    def test_gfx1250_solve_and_w_u_match_triton_kernels(self):
+        """The gfx1250 solve and w / u return the bits of the generic kernels on partial
+        chunks of several sequences, with beta in either dtype. The generic solve reduces
+        in another order at 2 and 4 warps, so autotune must not pick those here."""
+        from sglang.kernels.ops.attention.fla import (
+            chunk_fwd,
+            chunk_fwd_gfx1250,
+            wy_fast_gfx1250,
+        )
+
+        solve = chunk_fwd.chunk_gated_delta_rule_fwd_kkt_solve_kernel.fn
+        one_warp = [c for c in solve.configs if c.num_warps == 1][:1]
+
+        device = get_device()
+        Hk, Hv, D, lens = 4, 12, 128, (1, 15, 64, 100, 330, 0)
+        L = sum(lens)
+        torch.manual_seed(0)
+        k = torch.randn(1, L, Hk, D, device=device) + 0.5
+        cu_seqlens = torch.tensor([0, *lens], device=device).cumsum(0)
+        g = chunk_local_cumsum(
+            -0.05 * torch.rand(1, L, Hv, device=device),
+            chunk_size=CHUNK_SIZE,
+            cu_seqlens=cu_seqlens,
+        )
+        beta = torch.rand(1, L, Hv, device=device).to(torch.bfloat16)
+        args = dict(
+            k=torch.nn.functional.normalize(k, dim=-1).to(torch.bfloat16),
+            v=torch.randn(1, L, Hv, D, dtype=torch.bfloat16, device=device),
+            g=g,
+            cu_seqlens=cu_seqlens,
+        )
+        for dtype in (torch.bfloat16, torch.float32):
+            with self.subTest(beta=dtype):
+
+                def run(new):
+                    with contextlib.ExitStack() as es:
+                        es.enter_context(patch.object(solve, "configs", one_warp))
+                        es.enter_context(patch.object(solve, "cache", {}))
+                        launches = []
+                        for kernel in (chunk_fwd_gfx1250, wy_fast_gfx1250):
+                            supports = kernel.supports if new else lambda **_: False
+                            es.enter_context(patch.object(kernel, "supports", supports))
+                            launches.append(
+                                es.enter_context(
+                                    patch.object(kernel, "launch", wraps=kernel.launch)
+                                )
+                            )
+                        result = chunk_gated_delta_rule_fwd_intra(
+                            beta=beta.to(dtype), **args
+                        )
+                    counts = [launch.call_count for launch in launches]
+                    self.assertEqual(counts, [int(new)] * 2)
+                    return result
+
+                for got, expected in zip(run(True), run(False)):
+                    self.assertTrue(torch.equal(got, expected))
 
     @patch.object(chunk_o, "is_batch_invariant_mode_enabled", lambda: True)
     def test_short_sequence_output_independent_of_batchmates(self):

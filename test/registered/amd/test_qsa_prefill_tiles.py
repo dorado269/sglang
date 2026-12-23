@@ -58,10 +58,13 @@ def _reference(q, k, v, rows_of_kv, rows):
 class TestQSAPrefillTiles(CustomTestCase):
     def _check(self, run, reference, rows):
         def error(config):
-            override = patch.object(
+            tile = patch.object(
                 sparse_attn, "_get_best_config", lambda *a, **kw: config
             )
-            with override:
+            generic_kernel = patch.object(
+                sparse_attn, "_use_sparse_prefill_tdm", lambda *a: False
+            )
+            with tile, generic_kernel:
                 out = run()[rows].double()
             return float((out - reference).norm() / reference.norm())
 
@@ -128,6 +131,129 @@ class TestQSAPrefillTiles(CustomTestCase):
             _reference(q, k, v, indices, sampled),
             sampled,
         )
+
+
+class _Batch:
+    """Requests of ``news[i]`` query rows behind ``prefixes[i]`` cached tokens."""
+
+    def __init__(self, prefixes, news, kv_dtype=torch.float8_e4m3fn):
+        torch.manual_seed(2)
+        lengths = [p + n for p, n in zip(prefixes, news)]
+        self.rows, self.longest = sum(news), max(news)
+        slots = max(lengths) + 1000
+        self.q = torch.randn(self.rows, Q_HEADS, HEAD_DIM, device="cuda").to(
+            torch.bfloat16
+        )
+        self.k, self.v = (
+            torch.randn(slots, KV_HEADS, HEAD_DIM, device="cuda").to(kv_dtype)
+            for _ in range(2)
+        )
+        self.table = torch.stack(
+            [torch.randperm(slots, device="cuda")[: max(lengths)] for _ in news]
+        ).to(torch.int32)
+        visible = torch.cat(
+            [torch.arange(p + 1, p + n + 1) for p, n in zip(prefixes, news)]
+        )
+        self.indices = _selection(visible.cuda())
+        starts = [sum(news[:i]) for i in range(len(news) + 1)]
+        self.cu_q = torch.tensor(starts, device="cuda", dtype=torch.int32)
+        self.lengths = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+        request = torch.repeat_interleave(torch.arange(len(news)), torch.tensor(news))
+        self.slot_rows = torch.where(
+            self.indices >= 0,
+            self.table[request.cuda()].gather(1, self.indices.clamp(min=0).long()),
+            -1,
+        )
+
+    def run(self, **kwargs):
+        return sparse_attn.sparse_gqa_paged_prefill_triton(
+            self.q,
+            self.k,
+            self.v,
+            self.table,
+            self.indices,
+            self.cu_q,
+            self.lengths,
+            SCALE,
+            max_q=self.longest,
+            **kwargs,
+        )
+
+    def worst_row_error(self, out, rows):
+        reference = _reference(self.q, self.k, self.v, self.slot_rows, rows)
+        error = (out[rows].double() - reference).flatten(1).norm(dim=1)
+        return float((error / reference.flatten(1).norm(dim=1)).max())
+
+
+def _spy():
+    module = sparse_attn._sparse_prefill_tdm_module()
+    return patch.object(module, "sparse_prefill_tdm", wraps=module.sparse_prefill_tdm)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and sparse_attn.is_gfx1250_supported()
+    and sparse_attn._sparse_prefill_tdm_module() is not None,
+    "the TDM kernel runs on gfx1250 with Gluon's cdna5 ops",
+)
+class TestQSASparsePrefillTDMAccuracy(CustomTestCase):
+    def test_against_fp64(self):
+        """The generic kernel's bits, and its distance from fp64, on both sides of the row
+        count at which the kernels change."""
+        for name, prefixes, news, mover in (
+            ("255 rows", [5000], [255], False),
+            ("256 rows", [5000], [256], True),
+            ("long cached context", [120000], [600], True),
+            ("short and fresh requests", [5000, 700, 0], [400, 300, 130], True),
+            ("eight requests", [3000 + 7 * i for i in range(8)], [90] * 8, True),
+        ):
+            with self.subTest(name):
+                batch = _Batch(prefixes, news)
+                with _spy() as kernel:
+                    out = batch.run()
+                    self.assertEqual(kernel.called, mover)
+                    self.assertTrue(torch.equal(out, batch.run()))
+                no_mover = patch.object(
+                    sparse_attn, "_use_sparse_prefill_tdm", lambda *a: False
+                )
+                with no_mover:
+                    self.assertTrue(torch.equal(out, batch.run()))
+                rows = torch.arange(0, batch.rows, 3, device="cuda")
+                self.assertLess(batch.worst_row_error(out, rows), 1e-2)
+
+    def test_the_models_call(self):
+        """The operands of the model's extend of 3616 tokens behind 16384 cached ones:
+        int64 row bounds, 2051 int32 indices a row, an fp8 pool larger than the request
+        and the caller's output buffer."""
+        batch = _Batch([16384], [3616])
+        batch.cu_q = batch.cu_q.to(torch.int64)
+        self.assertEqual(batch.indices.shape, (3616, 2051))
+        out = torch.empty_like(batch.q)
+        with _spy() as kernel:
+            self.assertIs(batch.run(out=out), out)
+            self.assertTrue(kernel.called)
+        generic_kernel = patch.object(
+            sparse_attn, "_use_sparse_prefill_tdm", lambda *a: False
+        )
+        with generic_kernel:
+            self.assertTrue(torch.equal(out, batch.run()))
+
+    def test_other_pools_and_cards_keep_the_generic_kernel(self):
+        bf16 = _Batch([3000], [600], kv_dtype=torch.bfloat16)
+        with _spy() as kernel:
+            out = bf16.run()
+            self.assertFalse(kernel.called)
+        rows = torch.arange(0, 600, 13, device="cuda")
+        self.assertLess(bf16.worst_row_error(out, rows), 1e-2)
+        fp8 = _Batch([3000], [600])
+        for name, value in (
+            ("_is_gfx1250", False),
+            ("is_batch_invariant_mode_enabled", True),
+        ):
+            setting = patch.object(sparse_attn, name, lambda value=value: value)
+            with self.subTest(name), setting, _spy() as kernel:
+                fp8.run()
+                self.assertFalse(kernel.called)
 
 
 if __name__ == "__main__":

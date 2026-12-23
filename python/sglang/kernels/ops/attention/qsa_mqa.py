@@ -241,6 +241,15 @@ def _is_gfx1250() -> bool:
 
 
 @functools.lru_cache(maxsize=None)
+def _gluon_scores():
+    try:
+        from sglang.kernels.ops.attention import qsa_mqa_gluon
+    except ImportError:  # Triton without Gluon's gfx1250 (cdna5) ops
+        return None
+    return qsa_mqa_gluon
+
+
+@functools.lru_cache(maxsize=None)
 def _num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
@@ -361,15 +370,12 @@ def triton_qsa_mqa_prefill_relative(
         )
     logits = torch.empty((rows, columns), dtype=torch.float32, device=q.device)
     logits = logits[:, :width]
-    _launch_prefill(
-        q,
-        k,
-        logits,
-        row_starts,
-        row_ends,
-        score_scale or math.sqrt(q.shape[-1]),
-        relative=True,
-    )
+    scale = score_scale or math.sqrt(q.shape[-1])
+    gluon = _gluon_scores() if _is_gfx1250() else None
+    if gluon is not None and gluon.can_launch_qsa_prefill_scores(q, k, width):
+        gluon.launch_qsa_prefill_scores(q, k, logits, row_starts, row_ends, scale)
+        return logits
+    _launch_prefill(q, k, logits, row_starts, row_ends, scale, relative=True)
     return logits
 
 

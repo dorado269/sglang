@@ -9,16 +9,16 @@ import torch.nn.functional as F
 from sglang.kernels.ops.elementwise.hc_triton import (
     hc_combine_norm,
     hc_combine_norm_supported,
-    hc_combine_parts,
-    hc_combine_parts_supported,
     hc_mix_prefill,
-    hc_mix_prefill_gfx1250,
-    hc_mix_prefill_gfx1250_supported,
     hc_mix_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
 from sglang.kernels.ops.gemm.hc_mix_opt import MAX_ROWS as _HCX_MAX_ROWS
 from sglang.kernels.ops.gemm.hc_mix_opt import hc_mix_opt, hc_mix_opt_supported
+from sglang.kernels.ops.gemm.hc_mix_opt_prefill import (
+    hc_mix_opt_prefill,
+    hc_mix_opt_prefill_supported,
+)
 from sglang.kernels.ops.gemm.hc_mix_twopass import (
     hc_apply_inject as hc_twopass_apply_inject,
 )
@@ -110,21 +110,10 @@ class _InjectLogits(NamedTuple):
         return [_InjectLogits(g) for g in self.logits.tensor_split(sections)]
 
 
-class _PrefillInject(NamedTuple):
-    """This stage's inject dots as fp32 partial sums [column blocks, rows, hc_count],
-    from gfx1250's prefill mix."""
-
-    parts: torch.Tensor
-
-    def tensor_split(self, sections: int) -> list["_PrefillInject"]:
-        """Row slices that follow the residual through attention-TP scatter."""
-        return [_PrefillInject(p) for p in self.parts.tensor_split(sections, dim=1)]
-
-
 class _PendingInject(NamedTuple):
     """A combine ``residual + 2 sigmoid(logits / HC) * block_output`` deferred into the
-    next stage's ``hc_mix_opt``, which writes the combined streams into the
-    placeholder handed out in their place."""
+    next stage's ``hc_mix_opt`` or ``hc_mix_opt_prefill``, which writes the combined
+    streams into the placeholder handed out in their place."""
 
     block_output: torch.Tensor
     residual: torch.Tensor
@@ -323,8 +312,9 @@ class GatedResidual(nn.Module):
             and self.config.hc_per_branch_norm
             and envs.SGLANG_ROCM_HC_MIX_TWOPASS_FUSED.get()
         )
-        # Up to 384 rows on gfx1250: norm + mix (+ inject logits) in hc_mix_opt, ahead of
-        # the two-pass mix; each combine is deferred into the next mix.
+        # On gfx1250: norm + mix (+ inject logits) in hc_mix_opt, above its row limit in
+        # hc_mix_opt_prefill, ahead of the two-pass mix; each combine is deferred into the
+        # next mix.
         self._hcx_ok = (
             use_mix
             and _is_hip
@@ -501,23 +491,12 @@ class GatedResidual(nn.Module):
         )
 
     def _hcx_mix(self, hyper_input: torch.Tensor, prepared_norm):
-        """hc_mix_opt on the raw (or, with a pending combine, still to be combined)
-        residual; None when it does not fit."""
+        """hc_mix_opt / hc_mix_opt_prefill on the raw (or, with a pending combine, still
+        to be combined) residual; None when it does not fit."""
         down = self.input_mix_weight_down.weight
         up = self.input_mix_weight_up.weight
         norm_weight = self.hc_norm.weight
         inject = self.block_inject_weight.weight if self._use_combine else None
-        if not hc_mix_opt_supported(
-            hyper_input,
-            down,
-            up,
-            norm_weight,
-            self.hc_count,
-            self.hidden_size,
-            inject_weight=inject,
-            pending=isinstance(prepared_norm, _PendingInject),
-        ):
-            return None
         pending = None
         if isinstance(prepared_norm, _PendingInject):
             block_output, residual, logits = prepared_norm
@@ -531,7 +510,36 @@ class GatedResidual(nn.Module):
             ):
                 return None
             pending = (residual, block_output, logits)
-        mixed_input, logits = hc_mix_opt(
+        if hyper_input.shape[0] <= _HCX_MAX_ROWS:
+            mix_fn = hc_mix_opt
+            supported = hc_mix_opt_supported(
+                hyper_input,
+                down,
+                up,
+                norm_weight,
+                self.hc_count,
+                self.hidden_size,
+                inject_weight=inject,
+                pending=pending is not None,
+            )
+        else:
+            mix_fn = hc_mix_opt_prefill
+            supported = (
+                envs.SGLANG_HIP_HC_MIX_PREFILL.get()
+                and hc_mix_opt_prefill_supported(
+                    hyper_input,
+                    down,
+                    up,
+                    norm_weight,
+                    self.hc_count,
+                    self.hidden_size,
+                    inject_weight=inject,
+                    pending=pending,
+                )
+            )
+        if not supported:
+            return None
+        mixed_input, logits = mix_fn(
             hyper_input,
             down,
             up,
@@ -781,36 +789,6 @@ class GatedResidual(nn.Module):
                 self.hidden_size,
             ).to(self.params_dtype)
         elif (
-            # Row counts past hc_mix_opt's; the other architectures' limit is below.
-            _is_hip
-            and not torch.compiler.is_compiling()
-            and hyper_input_normed.shape[0] > _HCX_MAX_ROWS
-            and envs.SGLANG_HIP_HC_MIX_PREFILL.get()
-            # That mode's addmm takes no alpha.
-            and not is_batch_invariant_mode_enabled()
-            and hc_mix_prefill_gfx1250_supported(
-                hyper_input_normed,
-                self.input_mix_weight_down.weight,
-                self.input_mix_weight_up.weight,
-                self.hc_count,
-                self.hidden_size,
-                self.block_inject_weight.weight if self._use_combine else None,
-            )
-        ):
-            mixed_input, parts = hc_mix_prefill_gfx1250(
-                hyper_input_normed,
-                self.input_mix_weight_down.weight,
-                self.input_mix_weight_up.weight,
-                self.hc_count,
-                self.hidden_size,
-                self.block_inject_weight.weight if self._use_combine else None,
-            )
-            return mixed_input.to(self.params_dtype), (
-                hyper_input,
-                hyper_input_normed,
-                None if parts is None else _PrefillInject(parts),
-            )
-        elif (
             _is_hip
             and hyper_input_normed.shape[0] >= _HIP_PREFILL_MIX_MIN_ROWS
             and envs.SGLANG_HIP_HC_MIX_PREFILL.get()
@@ -855,36 +833,6 @@ class GatedResidual(nn.Module):
             hyper_input_normed.record_stream(stream)
         return mixed_input, (hyper_input, hyper_input_normed, partials)
 
-    def _combine_prefill(
-        self,
-        block_output: torch.Tensor,
-        hyper_input: torch.Tensor,
-        parts: torch.Tensor,
-        next_norm: Optional[GroupedGemmaRMSNorm] = None,
-    ) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]:
-        """The combine from the prefill mix's partial sums, and ``next_norm`` of it if
-        that is a per-branch norm; None when the operands do not fit."""
-        if not hc_combine_parts_supported(
-            block_output, hyper_input, parts, self.hc_count, self.hidden_size
-        ):
-            return None
-        # The kernel reads a weight for every branch.
-        fuse_norm = (
-            next_norm is not None
-            and next_norm.group_size == self.hidden_size
-            and next_norm.weight.shape == (self.hc_count * self.hidden_size,)
-            and next_norm.weight.is_contiguous()
-        )
-        return hc_combine_parts(
-            block_output,
-            hyper_input,
-            parts,
-            self.hc_count,
-            self.hidden_size,
-            next_norm.weight if fuse_norm else None,
-            next_norm.variance_epsilon if fuse_norm else 0.0,
-        )
-
     def combine_and_normalize(
         self,
         block_output: torch.Tensor,
@@ -894,18 +842,11 @@ class GatedResidual(nn.Module):
         """Return the combined residual and the next ``mix``'s ``prepared_norm``.
 
         That is the [M, HC * NP] FP32 partial sums of squares on the fused path,
-        ``next_norm`` of the BF16-rounded residual on the combine-norm paths,
+        ``next_norm`` of the BF16-rounded residual on the decode combine-norm path,
         and None otherwise or when ``next_norm`` is None.
         Pass ``next_norm`` only when no PLE or other update touches the residual first.
         """
         hyper_input, _, partials = residuals
-        if isinstance(partials, _PrefillInject):
-            fused = self._combine_prefill(
-                block_output, hyper_input, partials.parts, next_norm
-            )
-            if fused is not None:
-                return fused
-            return self.combine(block_output, residuals), None
         # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
         # This check tells them apart only because ROCm never sets _gate_stream.
         if self._fused_hc_ok and partials is not None:
@@ -919,10 +860,10 @@ class GatedResidual(nn.Module):
             self._hcx_defer
             and isinstance(partials, _InjectLogits)
             and next_norm is not None
-            and 0 < block_output.shape[0] <= _HCX_MAX_ROWS
+            and block_output.shape[0] > 0
             and not torch.compiler.is_compiling()
         ):
-            # The next stage's hc_mix_opt writes the placeholder before any read of it.
+            # The next stage's mix writes the placeholder before any read of it.
             return torch.empty_like(hyper_input), _PendingInject(
                 block_output, hyper_input, partials.logits
             )
@@ -986,11 +927,6 @@ class GatedResidual(nn.Module):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
-        if isinstance(partials, _PrefillInject):
-            fused = self._combine_prefill(block_output, hyper_input, partials.parts)
-            if fused is not None:
-                return fused[0]
-            partials = None  # below, from the normed residual
         if self._fused_hc_ok and partials is not None:
             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
 

@@ -29,7 +29,12 @@ import triton.language as tl
 
 # Largest row count served; the kernels tile rows by BLOCK_M.
 MAX_ROWS = 64
-_INJECT_BLOCK = 1024
+
+
+def _inject_tile(rows: int) -> tuple[int, int]:
+    """(rows, columns) a program of the combine, which serves prefill row counts too: a
+    row a program is the fastest for few rows and far too many programs for many."""
+    return (1, 1024) if rows <= 256 else (16, 256)
 
 
 # The row count varies per call; specializing it (== 1) only adds compiles.
@@ -100,7 +105,8 @@ def _hc_down_kernel(
 
     tile = (pid_m * NB + nb) * SPLIT
     tl.store(
-        part_ptr + (tile + sp) * (BLOCK_M * BLOCK_N)
+        part_ptr
+        + (tile + sp) * (BLOCK_M * BLOCK_N)
         + offs_m[:, None] * BLOCK_N
         + offs_n[None, :],
         acc,
@@ -230,30 +236,37 @@ def _hc_up_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows"])
 def _hc_inject_kernel(
     h_ptr,
     y_ptr,
     g_ptr,
     out_ptr,
+    num_rows,
     stride_h,
     stride_y,
     stride_out,
     inv_hc,
     HS: tl.constexpr,
     HC: tl.constexpr,
+    BLOCK_M: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """out[m, c * HS + j] = h[m, c * HS + j] + 2 sigmoid(g[m, c] / HC) * y[m, j]"""
-    row = tl.program_id(0).to(tl.int64)
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     c = tl.program_id(1)
     offs = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < HS
-    gate = 2.0 * tl.sigmoid(tl.load(g_ptr + row * HC + c) * inv_hc)
-    h = tl.load(h_ptr + row * stride_h + c * HS + offs, mask=mask).to(tl.float32)
-    y = tl.load(y_ptr + row * stride_y + offs, mask=mask).to(tl.float32)
+    mask_m = rows < num_rows
+    mask = mask_m[:, None] & (offs < HS)[None, :]
+    rows = rows.to(tl.int64)
+    g = tl.load(g_ptr + rows * HC + c, mask=mask_m, other=0.0)
+    gate = 2.0 * tl.sigmoid(g * inv_hc)[:, None]
+    rows = rows[:, None]
+    cols = offs[None, :]
+    h = tl.load(h_ptr + rows * stride_h + c * HS + cols, mask=mask).to(tl.float32)
+    y = tl.load(y_ptr + rows * stride_y + cols, mask=mask).to(tl.float32)
     tl.store(
-        out_ptr + row * stride_out + c * HS + offs,
+        out_ptr + rows * stride_out + c * HS + cols,
         (h + gate * y).to(out_ptr.dtype.element_ty),
         mask=mask,
     )
@@ -446,18 +459,21 @@ def hc_apply_inject(
     if m == 0:
         return out
     y = y.contiguous() if y.stride(-1) != 1 else y
-    _hc_inject_kernel[(m, hc, triton.cdiv(hs, _INJECT_BLOCK))](
+    block_m, block = _inject_tile(m)
+    _hc_inject_kernel[(triton.cdiv(m, block_m), hc, triton.cdiv(hs, block))](
         h,
         y,
         g,
         out,
+        m,
         h.stride(0),
         y.stride(0),
         out.stride(0),
         1.0 / hc,
         HS=hs,
         HC=hc,
-        BLOCK=_INJECT_BLOCK,
+        BLOCK_M=block_m,
+        BLOCK=block,
         num_warps=4,
     )
     return out

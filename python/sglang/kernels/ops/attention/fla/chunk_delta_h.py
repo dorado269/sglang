@@ -17,6 +17,7 @@ from sglang.kernels.ops.attention.fla.index import (
 from sglang.kernels.ops.attention.fla.op import exp, exp2, safe_exp
 from sglang.kernels.ops.attention.fla.utils import (
     autotune_cache_kwargs,
+    gfx1250_kernels,
     is_nvidia_hopper,
 )
 from sglang.srt.utils import is_gfx1250_supported
@@ -409,6 +410,34 @@ def chunk_gated_delta_rule_fwd_h(
             v_new = torch.empty_like(u)
     else:
         v_new = None
+
+    gluon = gfx1250_kernels("chunk_delta_h_gfx1250") if v_new is not None else None
+    if gluon is not None and gluon.supports(
+        k=k,
+        w=w,
+        u=u,
+        g=g,
+        gk=gk,
+        initial_state=initial_state,
+        cu_seqlens=cu_seqlens,
+    ):
+        gluon.launch(
+            k=k,
+            w=w,
+            u=u,
+            v_new=v_new,
+            g=g,
+            h=h,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            cu_seqlens=cu_seqlens,
+            chunk_offsets=chunk_offsets,
+            track_state=track_state,
+            track_chunk_idx=track_chunk_idx,
+            inplace_update=inplace_update,
+            chunk_size=BT,
+        )
+        return h, v_new
 
     def grid(meta):
         return (N * H, triton.cdiv(V, meta["BV"]))

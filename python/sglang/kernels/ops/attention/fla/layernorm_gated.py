@@ -17,6 +17,7 @@ from einops import rearrange
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -307,6 +308,32 @@ def _layer_norm_fwd(
     if bias is not None:
         assert bias.stride(-1) == 1
         assert bias.shape == (N,)
+    gluon = gfx1250_kernels("layernorm_gated_gfx1250") if quant_heads else None
+    if gluon is not None and gluon.supports(
+        x=x,
+        weight=weight,
+        z=z,
+        heads=quant_heads,
+        has_bias=bias is not None,
+        is_rms_norm=is_rms_norm,
+        norm_before_gate=norm_before_gate,
+        activation=activation,
+    ):
+        assert ngroups == 1 and M % quant_heads == 0
+        tokens = M // quant_heads
+        q = x.new_empty(tokens, quant_heads * N, dtype=torch.float8_e4m3fn)
+        s = x.new_empty(tokens, 1, dtype=torch.float32)
+        gluon.launch(
+            x=x,
+            z=z,
+            weight=weight,
+            eps=eps,
+            heads=quant_heads,
+            activation=activation,
+            q=q,
+            s=s,
+        )
+        return (q, s), None, None
     # allocate output
     if out is not None:
         assert out.shape == x.shape

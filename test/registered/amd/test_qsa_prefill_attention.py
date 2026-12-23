@@ -1,12 +1,12 @@
 """QSA prefill attention-layer kernels on gfx1250 against the kernels they
 replace, bit for bit.
 
-Sparse prefill attention over more than 512 query rows runs a TDM-gather Gluon
+Sparse prefill attention over 256 query rows or more runs a TDM-gather Gluon
 kernel whose online softmax takes the same 32-token blocks in the same order as
 ``_sparse_gqa_chunk_prefill`` at (BLOCK_N 32, 2 warps, 3 stages), the gfx1250
 tile for those batches. Checked directly on edge cases (early rows with -1
 tails, two entries over one slot-table row, -1 holes, pool rows past 2**32
-bytes) and through ``sparse_gqa_paged_prefill_triton``, where 129-512 rows and
+bytes) and through ``sparse_gqa_paged_prefill_triton``, where fewer rows and
 unsupported layouts keep the Triton kernel.
 
 The q / k Gemma RMSNorm + gate split runs 8 rows per CTA from 9216 q rows
@@ -181,8 +181,8 @@ class TestQSASparsePrefillTDM(CustomTestCase):
                 {"cu_q": torch.int64, "kv_lens": torch.int64},
                 True,
             ),
-            "513 rows": (dict(entries=[(3000, 300), (0, 213)]), {}, True),
-            "512 rows": (dict(entries=[(3000, 300), (0, 212)]), {}, False),
+            "256 rows": (dict(entries=[(3000, 200), (0, 56)]), {}, True),
+            "255 rows": (dict(entries=[(3000, 200), (0, 55)]), {}, False),
             "200 rows": (dict(entries=[(3000, 200)]), {}, False),
             "int64 slot table": (
                 dict(entries=[(20000, 1200)]),

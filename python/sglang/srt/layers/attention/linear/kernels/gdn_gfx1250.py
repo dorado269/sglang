@@ -2,7 +2,7 @@
 accepts run a chain of four kernels, every other call the Triton extend.
 
 1. the gates from the a / b columns of the input projection and their chunk-local
-   cumsum (gdn_gate_cumsum; the Gluon one for long batches);
+   cumsum (gdn_gate_cumsum);
 2. the l2norm of q and k, read from the qkv split's views, and each chunk's gated
    causal q k^T (qk_l2norm_gated_qk);
 3. kkt, the (I + A)^{-1} solve and w / u in one kernel (chunk_gdn_kkt_w_u), so A is never
@@ -10,6 +10,9 @@ accepts run a chain of four kernels, every other call the Triton extend.
 4. the h recurrence and the output in one Gluon kernel (gdn_gfx1250_gluon.chunk_gdn_h_o):
    h and v_new stay on chip, h is written only for radix tracking, o goes to the
    caller's buffer.
+Longer batches (_SPLIT_MIN_CHUNKS) run steps 2 and 4 as l2norm_fwd, chunk_delta_h_gfx1250
+and chunk_o_gfx1250 where three value heads share a key head, and step 3 as chunk_fwd_gfx1250
+and wy_fast_gfx1250.
 
 The steps are bitwise equal to fused_gdn_gating + chunk_local_cumsum, l2norm_fwd,
 chunk_gated_delta_rule_fwd_intra, and chunk_gated_delta_rule_fwd_h + chunk_fwd_kernel_o.
@@ -21,10 +24,13 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention.fla.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from sglang.kernels.ops.attention.fla.chunk_fwd import _MERGE_DOT_PRECISION as _PREC
+from sglang.kernels.ops.attention.fla.chunk_fwd import chunk_gated_delta_rule_fwd_intra
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
+from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.kernels.ops.attention.fla.op import safe_exp
-from sglang.kernels.ops.attention.fla.utils import has_packed_slots
+from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels, has_packed_slots
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import (
     _gdn_gating_values,
     fused_gdn_gating,
@@ -34,9 +40,10 @@ from sglang.srt.layers.attention.linear.kernels import gdn_gfx1250_gluon
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 
 CHUNK_SIZE = 64
-# One Gluon program per chunk leaves the GPU mostly idle on short batches (per layer:
-# 2048 tokens 7.8 us vs 4.7 for the Triton kernel, 8192 8.0 vs 9.4, 16000 8.5 vs 33.9).
-_GLUON_GATE_MIN_CHUNKS = 128
+# From this many chunks on the steps run as more, faster kernels. Below it launching a layer
+# takes the host longer than its kernels take the GPU, so fewer launches win. Measured on
+# MI455X with 36 layers: even at 64 chunks, split faster at 96; the value lies between.
+_SPLIT_MIN_CHUNKS = 80
 
 
 @triton.jit
@@ -83,10 +90,6 @@ def gdn_gate_cumsum_kernel(
 
 def gdn_gate_cumsum(A_log, a, b, dt_bias, cu_seqlens, chunk_indices):
     """(chunk_local_cumsum(g), beta) for (g, beta) = fused_gdn_gating(A_log, a, b, dt_bias)."""
-    if len(chunk_indices) >= _GLUON_GATE_MIN_CHUNKS:
-        return gdn_gfx1250_gluon.gdn_gate_cumsum(
-            A_log, a, b, dt_bias, cu_seqlens, chunk_indices
-        )
     T, H = a.shape
     g = torch.empty(1, T, H, dtype=torch.float32, device=a.device)
     beta = torch.empty(1, T, H, dtype=torch.float32, device=a.device)
@@ -492,6 +495,53 @@ def chunk_gdn_kkt_w_u(k, v, g, beta, cu_seqlens, chunk_indices):
     return w, u
 
 
+def _state_then_output(
+    q,
+    k,
+    w,
+    u,
+    g,
+    *,
+    initial_state,
+    initial_state_indices,
+    cu_seqlens,
+    chunk_indices,
+    inplace_update,
+    save_h,
+    o,
+):
+    """gdn_gfx1250_gluon.chunk_gdn_h_o in two launches. The recurrence is a serial chain,
+    the output is not: apart, the chain has less to do a step, and the output runs on
+    every CU with q k^T shared by the three heads of a key head."""
+    h, v_new = chunk_gated_delta_rule_fwd_h(
+        k=k,
+        w=w,
+        u=u,
+        g=g,
+        initial_state=initial_state,
+        initial_state_indices=initial_state_indices,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        inplace_update=inplace_update,
+        inplace_v_new=True,
+    )
+    if o is None:
+        o = torch.empty_like(v_new)
+    gfx1250_kernels("chunk_o_gfx1250").launch(
+        q=q,
+        k=k,
+        v=v_new,
+        h=h,
+        g=g,
+        o=o,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        scale=k.shape[-1] ** -0.5,
+        chunk_size=CHUNK_SIZE,
+    )
+    return o, h if save_h else None
+
+
 def chunk_gated_delta_rule_gfx1250(
     q,
     k,
@@ -512,8 +562,40 @@ def chunk_gated_delta_rule_gfx1250(
     dt_bias), use_qk_l2norm_in_kernel=True) for the inputs Gfx1250GDNKernel checks."""
     chunk_indices = prepare_chunk_indices(cu_seqlens, CHUNK_SIZE)
     g, beta = gdn_gate_cumsum(A_log, a, b, dt_bias, cu_seqlens, chunk_indices)
-    q, k, A_qk = qk_l2norm_gated_qk(q, k, g, cu_seqlens, chunk_indices)
-    w, u = chunk_gdn_kkt_w_u(k, v, g, beta, cu_seqlens, chunk_indices)
+    output_kernel = gfx1250_kernels("chunk_o_gfx1250")
+    split = output_kernel is not None and len(chunk_indices) >= _SPLIT_MIN_CHUNKS
+    split_output = split and v.shape[2] == output_kernel.HEADS_PER_KEY * k.shape[2]
+    if split_output:
+        q, k = l2norm_fwd(q), l2norm_fwd(k)
+    else:
+        q, k, A_qk = qk_l2norm_gated_qk(q, k, g, cu_seqlens, chunk_indices)
+    if not split:
+        w, u = chunk_gdn_kkt_w_u(k, v, g, beta, cu_seqlens, chunk_indices)
+    else:
+        w, u, _ = chunk_gated_delta_rule_fwd_intra(
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            cu_seqlens=cu_seqlens,
+            chunk_size=CHUNK_SIZE,
+            chunk_indices=chunk_indices,
+        )
+    if split_output:
+        return _state_then_output(
+            q,
+            k,
+            w,
+            u,
+            g,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            inplace_update=inplace_update,
+            save_h=save_h,
+            o=o,
+        )
     return gdn_gfx1250_gluon.chunk_gdn_h_o(
         q,
         k,
