@@ -94,6 +94,19 @@ def _row_commit_enabled() -> bool:
     return torch.version.hip is not None and is_gfx1250_supported()
 
 
+def _use_row_commit(checkpoint_state, d_cache, K) -> bool:
+    # The measured case only: a bf16 state with the 16-record ring. FP32 states keep the
+    # stock commit, as they do with the tiled commit. Every batch size takes it, one
+    # request included: a row's result does not depend on the batch, whereas the tiled
+    # commit's floor only picks between two commits with the same bits.
+    return (
+        _row_commit_enabled()
+        and checkpoint_state.dtype == torch.bfloat16
+        and d_cache.shape[-2] == _TILED_COMMIT_RING
+        and K == triton.next_power_of_2(K)
+    )
+
+
 class _TiledCommitLaunch(NamedTuple):
     bv: int
     bk: int
@@ -1972,8 +1985,8 @@ def commit_gdn_replayssm_circular(
     k_residual_buf = k_residual_cache if has_residual else k_cache
     BV = min(triton.next_power_of_2(V), 64)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
-    # On gfx1250 the row commit takes power-of-two K ahead of the tiled commit.
-    row_commit = _row_commit_enabled() and K == triton.next_power_of_2(K)
+    # On gfx1250 the row commit takes its case ahead of the tiled commit.
+    row_commit = _use_row_commit(checkpoint_state, d_cache, K)
     # The tiled commit takes the shapes it supports, given enough programs per SM.
     tiled = (not row_commit) and _use_tiled_commit(
         checkpoint_state, d_cache, k_cache, H, HV, V, K, B, has_track
