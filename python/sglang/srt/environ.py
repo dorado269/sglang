@@ -1036,6 +1036,11 @@ class Envs:
     # The part of --hicache-size, in GB, that holds Mamba states on a hybrid model;
     # the rest holds KV. Unset: the split follows the device pools' bytes.
     SGLANG_HICACHE_MAMBA_SIZE_GB = EnvFloat(None)
+    # Copy the Mamba side-state rows (PLE short-conv window, N-gram history) with the
+    # Mamba transfer kernel on ROCm as on CUDA, and upload CPU backup host indices
+    # through pinned memory, so neither leg of a Mamba host transfer waits on the
+    # host for the stream. Off keeps the blocking index_select + .to() copy on ROCm.
+    SGLANG_OPT_MAMBA_SLOT_STATE_TRANSFER_KERNEL = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
