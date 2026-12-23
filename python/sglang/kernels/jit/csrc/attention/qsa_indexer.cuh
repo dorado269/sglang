@@ -9,6 +9,9 @@
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
+#ifdef USE_ROCM
+#include <sgl_kernel/quantization/fp8.cuh>
+#endif
 
 #include <tvm/ffi/container/tensor.h>
 
@@ -56,7 +59,21 @@ SGL_DEVICE TOut qsa_storage_cast(T value) {
   if constexpr (std::is_same_v<TOut, T>) {
     return value;
   } else {
+#ifdef USE_ROCM
+    // fp8_e4m3_t is a plain uint8_t on ROCm, so DTypeTrait<TOut>::from would be an
+    // integer conversion. Encode OCP e4m3 instead: v_cvt_pk_fp8_f32 (RNE) where the
+    // arch has it, clamped like the shared fp8 helper since it does not saturate.
+    static_assert(std::is_same_v<TOut, fp8_e4m3_t>, "ROCm QSA indexer cache: T or e4m3");
+    const float f = static_cast<float>(value);
+#if defined(__gfx1250__) || defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__)
+    const float v = isnan(f) ? f : fmaxf(fminf(f, kFP8E4M3Max), -kFP8E4M3Max);
+    return static_cast<TOut>(__builtin_amdgcn_cvt_pk_fp8_f32(v, v, 0, false) & 0xFF);
+#else
+    return device::fp8::cvt_float_to_fp8_e4m3</*kPreserveNaN=*/true>(f);
+#endif
+#else
     return DTypeTrait<TOut>::from(static_cast<float>(value));
+#endif
   }
 }
 

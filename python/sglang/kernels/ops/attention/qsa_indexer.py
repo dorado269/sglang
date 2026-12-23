@@ -36,6 +36,14 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 
+def _kernel_view(t: torch.Tensor) -> torch.Tensor:
+    """The JIT kernels' fp8_e4m3_t is a plain uint8_t on ROCm, so their tensor checks
+    expect uint8: hand fp8 tensors over as byte views there (the kernels write e4m3)."""
+    if t.dtype == torch.float8_e4m3fn and torch.version.hip is not None:
+        return t.view(torch.uint8)
+    return t
+
+
 @cache_once
 def _jit_qsa_indexer_module(
     dtype: torch.dtype, out_dtype: torch.dtype, head_dim: int, is_neox_style: bool
@@ -147,7 +155,7 @@ def qsa_index_q_prep_compress(
     module = _jit_qsa_indexer_fused_module(qk.dtype, out_dtype, head_dim, is_neox_style)
     module.prep_compress(
         qk,
-        q_out,
+        _kernel_view(q_out),
         q_weight,
         cos_sin_cache,
         axis_map,
@@ -162,7 +170,7 @@ def qsa_index_q_prep_compress(
         group_locs,
         k_weight,
         write_locs,
-        compressed_k_buffer,
+        _kernel_view(compressed_k_buffer),
         compress_ratio,
         k_eps,
         rows_per_cta,
@@ -248,7 +256,7 @@ def qsa_index_q_norm_rope_store(
         q_prep = module.q_prep
     q_prep(
         qk,
-        q_out,
+        _kernel_view(q_out),
         weight,
         cos_sin_cache,
         axis_map,
@@ -312,7 +320,7 @@ def qsa_index_k_compress_store(
         axis_map,
         weight,
         write_locs,
-        compressed_k_buffer,
+        _kernel_view(compressed_k_buffer),
         compress_ratio,
         rotary_dim,
         eps,
