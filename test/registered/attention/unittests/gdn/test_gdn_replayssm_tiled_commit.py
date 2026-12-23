@@ -31,6 +31,17 @@ pytestmark = [
     ),
 ]
 
+
+@pytest.fixture(autouse=True)
+def _without_row_commit():
+    # gfx1250 takes the row commit ahead of both kernels; these cases compare the
+    # tiled commit with the stock one.
+    from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as gdn
+
+    with mock.patch.object(gdn, "_row_commit_enabled", return_value=False):
+        yield
+
+
 DEVICE = "cuda"
 LAYERS, SLOTS, D, RING = 2, 12, 128, 16
 B = 4  # request rows of each case
