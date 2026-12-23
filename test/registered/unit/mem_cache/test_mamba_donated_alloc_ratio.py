@@ -999,6 +999,24 @@ class TestHostOnlyParkedCheckpointCopy(CustomTestCase):
                     engine.host_to_device_stream.wait_event.called, not host_wait
                 )
 
+    def test_the_copy_follows_the_forward_stream_without_the_war_barrier(self):
+        """REGRESSION: without the WAR barrier (off by default on ROCm) a checkpoint
+        copy on its own stream read the source slot before the forward still writing
+        it had finished; the copy must be queued behind the forward stream."""
+        for war_barrier in (False, True):
+            comp, controller, engine, _, _ = _host_only_component()
+            with (
+                self.subTest(war_barrier=war_barrier),
+                patch(
+                    "sglang.srt.managers.utils.is_war_barrier_enabled",
+                    return_value=war_barrier,
+                ),
+            ):
+                self._copy(comp, finished=False, keep_idx=None)
+                after = engine.submit_device_to_host.call_args.kwargs["after_stream"]
+                expected = None if war_barrier else controller.write_fence_stream
+                self.assertIs(after, expected)
+
     def test_the_copy_is_recorded_for_page_moves_and_adds_no_wait(self):
         """A unified pool's page move waits only for recorded transfers; unrecorded,
         a relief can reuse a parked or running slot's bytes before the copy reads.
