@@ -183,6 +183,75 @@ class TestInTreeTables(CustomTestCase):
                 rel = (out.float() - ref).norm() / ref.norm()
                 self.assertLess(rel.item(), 0.02)
 
+    def test_gfx1250_prefill_rows_are_picked_and_accurate(self):
+        """The rows between powers of two of the N=2560 K=6144 FP8 GEMM and the N=512
+        K=2560 BF16 rows are what aiter's lookup returns, also for an M that pads to one
+        (its last tile is partial), and their kernels are as close to an FP32 product as
+        FP8 / BF16 inputs allow."""
+        import torch
+        from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+        from aiter.ops import gemm_op_a8w8
+        from aiter.ops.shuffle import shuffle_weight
+        from aiter.tuned_gemm import get_GEMM_A16W16_config, tgemm
+
+        if (get_gfx(), get_cu_num()) != ("gfx1250", 256):
+            self.skipTest("the rows are tuned for gfx1250 with 256 CUs")
+
+        def installed_rows(table, n, k):
+            csvs = table.csv_paths()
+            _, path = tables.install_intree_table(
+                table, csvs, out_dir=os.path.join(self.tmp, "out")
+            )
+            rows = tables.read_intree_rows(table, csvs)
+            rows = rows[
+                (rows["gfx"] == "gfx1250") & (rows["N"] == n) & (rows["K"] == k)
+            ]
+            return path, dict(zip(rows["M"], rows["kernelName"]))
+
+        def rel_err(out, ref):
+            return ((out.float() - ref).norm() / ref.norm()).item()
+
+        torch.manual_seed(0)
+        n, k = 2560, 6144
+        path, kernels = installed_rows(tables.A8W8_BPRESHUFFLE, n, k)
+        fp8 = aiter.dtypes.fp8
+        w = (torch.randn(n, k, device="cuda") / 4).to(fp8)
+        w_scale = torch.rand(n, 1, device="cuda") + 0.5
+        w_shuffled = shuffle_weight(w, (16, 16))
+        tuned = sorted(m for m in kernels if m & (m - 1))
+        for m, row in [*zip(tuned, tuned), (321, 352), (801, 832)]:
+            with self.subTest(n=n, m=m):
+                config = gemm_op_a8w8.get_GEMM_config_with_quant_type(
+                    m, n, k, fp8, path
+                )
+                self.assertEqual(config["kernelName"], kernels[row])
+                x = (torch.randn(m, k, device="cuda") / 4).to(fp8)
+                x_scale = torch.rand(m, 1, device="cuda") + 0.5
+                out = aiter.gemm_a8w8_bpreshuffle(
+                    x, w_shuffled, x_scale, w_scale, dtype=torch.bfloat16
+                )
+                ref = (x.float() @ w.float().t()) * x_scale * w_scale.t()
+                self.assertLess(rel_err(out, ref), 5e-3)
+
+        n, k = 512, 2560
+        _, kernels = installed_rows(tables.GEMM_BF16, n, k)
+        bf16 = torch.bfloat16
+        w = torch.randn(n, k, device="cuda", dtype=bf16) / 16
+        for m, row in (
+            (2048, 2048),
+            (3000, 4096),
+            (4096, 4096),
+            (8192, 8192),
+            (16384, 16384),
+        ):
+            with self.subTest(n=n, m=m):
+                config = get_GEMM_A16W16_config(m, n, k, False, str(bf16), str(bf16))
+                self.assertEqual(config["kernelName"], kernels[row])
+                x = torch.randn(m, k, device="cuda", dtype=bf16)
+                self.assertLess(
+                    rel_err(tgemm.mm(x, w), x.float() @ w.float().t()), 5e-3
+                )
+
 
 class TestTritonJson(CustomTestCase):
     def setUp(self):

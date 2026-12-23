@@ -75,6 +75,7 @@ from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.device import (
     is_gfx95_supported,
+    is_gfx1250_supported,
     is_pin_memory_available,
     is_sm100_supported,
 )
@@ -433,6 +434,24 @@ class GDNKernelDispatcher:
 
         if prefill_backend.is_triton():
             self.extend_kernel = triton_kernel
+            # The fused gfx1250 chain's Gluon kernels need the tensor-data-mover API of
+            # recent Triton (async_load_fused); older builds keep the Triton extend.
+            has_tdm = False
+            if is_gfx1250_supported():
+                try:
+                    from triton.experimental.gluon import language as gl
+
+                    has_tdm = hasattr(gl.amd.gfx1250.tdm, "async_load_fused")
+                except (ImportError, AttributeError):
+                    pass
+            if has_tdm:
+                from sglang.srt.layers.attention.linear.kernels.gdn_gfx1250 import (
+                    Gfx1250GDNKernel,
+                )
+
+                self.extend_kernel = Gfx1250GDNKernel(
+                    round_beta_to_input_dtype=round_beta_to_input_dtype
+                )
         elif prefill_backend.is_intel_xpu():
             self.extend_kernel = xpu_kernel
         elif prefill_backend.is_cutedsl():

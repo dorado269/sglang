@@ -90,6 +90,8 @@ class FakePool:
     """Minimal stand-in for the QSA KV pool buffers used by the indexer."""
 
     index_state_dtype = torch.bfloat16
+    # No rows without an owner: every ring row a test names is stored.
+    qsa_ring_size = 0
 
     def __init__(
         self,

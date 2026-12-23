@@ -9,7 +9,11 @@ import torch.nn.functional as F
 from sglang.kernels.ops.elementwise.hc_triton import (
     hc_combine_norm,
     hc_combine_norm_supported,
+    hc_combine_parts,
+    hc_combine_parts_supported,
     hc_mix_prefill,
+    hc_mix_prefill_gfx1250,
+    hc_mix_prefill_gfx1250_supported,
     hc_mix_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
@@ -17,6 +21,8 @@ from sglang.kernels.ops.gemm.hc_mix_opt import MAX_ROWS as _HCX_MAX_ROWS
 from sglang.kernels.ops.gemm.hc_mix_opt import hc_mix_opt, hc_mix_opt_supported
 from sglang.kernels.ops.gemm.hc_mix_twopass import (
     hc_apply_inject as hc_twopass_apply_inject,
+)
+from sglang.kernels.ops.gemm.hc_mix_twopass import (
     hc_mix_twopass,
     hc_mix_twopass_supported,
 )
@@ -39,9 +45,9 @@ _is_hip = is_hip()
 @lru_cache(maxsize=1)
 def _use_hc_twopass() -> bool:
     # The persistent mix's device-scope grid barriers cost ~20 us per call on gfx1250.
-    return (
-        _is_hip and is_gfx1250_supported() and envs.SGLANG_ROCM_HC_MIX_TWOPASS.get()
-    )
+    return _is_hip and is_gfx1250_supported() and envs.SGLANG_ROCM_HC_MIX_TWOPASS.get()
+
+
 # Past this the fused kernel's one-program-per-branch gate loses to the JIT
 # combine plus a separate norm (41 vs 29 us at 2048 rows on MI355X).
 _HIP_COMBINE_NORM_MAX_ROWS = 512
@@ -102,6 +108,17 @@ class _InjectLogits(NamedTuple):
     def tensor_split(self, sections: int) -> list["_InjectLogits"]:
         """Row slices that follow the residual through attention-TP scatter."""
         return [_InjectLogits(g) for g in self.logits.tensor_split(sections)]
+
+
+class _PrefillInject(NamedTuple):
+    """This stage's inject dots as fp32 partial sums [column blocks, rows, hc_count],
+    from gfx1250's prefill mix."""
+
+    parts: torch.Tensor
+
+    def tensor_split(self, sections: int) -> list["_PrefillInject"]:
+        """Row slices that follow the residual through attention-TP scatter."""
+        return [_PrefillInject(p) for p in self.parts.tensor_split(sections, dim=1)]
 
 
 class _PendingInject(NamedTuple):
@@ -764,6 +781,36 @@ class GatedResidual(nn.Module):
                 self.hidden_size,
             ).to(self.params_dtype)
         elif (
+            # Row counts past hc_mix_opt's; the other architectures' limit is below.
+            _is_hip
+            and not torch.compiler.is_compiling()
+            and hyper_input_normed.shape[0] > _HCX_MAX_ROWS
+            and envs.SGLANG_HIP_HC_MIX_PREFILL.get()
+            # That mode's addmm takes no alpha.
+            and not is_batch_invariant_mode_enabled()
+            and hc_mix_prefill_gfx1250_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+                self.block_inject_weight.weight if self._use_combine else None,
+            )
+        ):
+            mixed_input, parts = hc_mix_prefill_gfx1250(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+                self.block_inject_weight.weight if self._use_combine else None,
+            )
+            return mixed_input.to(self.params_dtype), (
+                hyper_input,
+                hyper_input_normed,
+                None if parts is None else _PrefillInject(parts),
+            )
+        elif (
             _is_hip
             and hyper_input_normed.shape[0] >= _HIP_PREFILL_MIX_MIN_ROWS
             and envs.SGLANG_HIP_HC_MIX_PREFILL.get()
@@ -808,6 +855,36 @@ class GatedResidual(nn.Module):
             hyper_input_normed.record_stream(stream)
         return mixed_input, (hyper_input, hyper_input_normed, partials)
 
+    def _combine_prefill(
+        self,
+        block_output: torch.Tensor,
+        hyper_input: torch.Tensor,
+        parts: torch.Tensor,
+        next_norm: Optional[GroupedGemmaRMSNorm] = None,
+    ) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]:
+        """The combine from the prefill mix's partial sums, and ``next_norm`` of it if
+        that is a per-branch norm; None when the operands do not fit."""
+        if not hc_combine_parts_supported(
+            block_output, hyper_input, parts, self.hc_count, self.hidden_size
+        ):
+            return None
+        # The kernel reads a weight for every branch.
+        fuse_norm = (
+            next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and next_norm.weight.shape == (self.hc_count * self.hidden_size,)
+            and next_norm.weight.is_contiguous()
+        )
+        return hc_combine_parts(
+            block_output,
+            hyper_input,
+            parts,
+            self.hc_count,
+            self.hidden_size,
+            next_norm.weight if fuse_norm else None,
+            next_norm.variance_epsilon if fuse_norm else 0.0,
+        )
+
     def combine_and_normalize(
         self,
         block_output: torch.Tensor,
@@ -817,11 +894,18 @@ class GatedResidual(nn.Module):
         """Return the combined residual and the next ``mix``'s ``prepared_norm``.
 
         That is the [M, HC * NP] FP32 partial sums of squares on the fused path,
-        ``next_norm`` of the BF16-rounded residual on the decode combine-norm path,
+        ``next_norm`` of the BF16-rounded residual on the combine-norm paths,
         and None otherwise or when ``next_norm`` is None.
         Pass ``next_norm`` only when no PLE or other update touches the residual first.
         """
         hyper_input, _, partials = residuals
+        if isinstance(partials, _PrefillInject):
+            fused = self._combine_prefill(
+                block_output, hyper_input, partials.parts, next_norm
+            )
+            if fused is not None:
+                return fused
+            return self.combine(block_output, residuals), None
         # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
         # This check tells them apart only because ROCm never sets _gate_stream.
         if self._fused_hc_ok and partials is not None:
@@ -902,6 +986,11 @@ class GatedResidual(nn.Module):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
+        if isinstance(partials, _PrefillInject):
+            fused = self._combine_prefill(block_output, hyper_input, partials.parts)
+            if fused is not None:
+                return fused[0]
+            partials = None  # below, from the normed residual
         if self._fused_hc_ok and partials is not None:
             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
 

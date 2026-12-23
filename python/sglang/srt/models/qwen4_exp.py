@@ -129,11 +129,14 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_parallel,
+    get_stream,
     linear_attn_parallel_group,
 )
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
+    is_gfx1250_supported,
+    is_hip,
     is_npu,
     logger,
 )
@@ -141,6 +144,7 @@ from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+_is_gfx1250 = is_hip() and is_gfx1250_supported()
 _use_aiter = use_aiter()
 
 if _is_npu:
@@ -184,6 +188,8 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         hidden_states=hidden_states,
         positions=positions,
         forward_batch=forward_batch,
+        # gfx1250: the packed prefill selection may be written into the bridge.
+        out=output if _is_gfx1250 else None,
     )
     if output is None:
         # Separate buffers cost up to buckets * max_tokens * block_topk * 4B * QSA
@@ -191,8 +197,20 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         # shared. Graphs captured on a smaller bridge keep writing and reading it.
         output = topk.new_empty((hidden_states.shape[0], topk.shape[1]))
         layer._qsa_prefill_topk_bridges.insert(0, output)
+    rows = topk.shape[0]
+    if (
+        topk.data_ptr() == output.data_ptr()
+        and topk.dtype == output.dtype
+        and topk.dim() == output.dim() == 2
+        and topk.shape[1] == output.shape[1]
+        and topk.stride() == output.stride()
+        and rows <= output.shape[0]
+    ):
+        # Selected in place: only the rows past the selection are cleared.
+        output[rows:].fill_(0)
+        return
     output.fill_(0)
-    output[: topk.shape[0]].copy_(topk)
+    output[:rows].copy_(topk)
 
 
 def _get_ple_forward_mode(forward_batch: ForwardBatch) -> ForwardMode:
@@ -2212,6 +2230,11 @@ class Qwen4ExpAttentionDecoderLayer(
         )
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
         self._qsa_prefill_topk_bridges: list = []
+        # Side stream of the decode-graph indexer overlap. ROCm builds the model
+        # without an alt stream; on gfx1250 the indexer gets one of its own.
+        self._qsa_indexer_stream = alt_stream
+        if self.is_qsa and alt_stream is None and _is_gfx1250:
+            self._qsa_indexer_stream = get_stream("qsa_indexer")
         if self.is_qsa:
             self.indexer = build_qsa_indexer(
                 config=config,
@@ -2259,6 +2282,7 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
         from sglang.srt.layers.attention.qsa.sparse_attn import (
@@ -2291,6 +2315,9 @@ class Qwen4ExpAttentionDecoderLayer(
                 if positions.ndim == 2
                 else forward_batch.positions
             )
+        if out is not None:
+            # The packed prefill selection may land in these rows in place.
+            indexer_kwargs["out"] = out
         topk_indices = self.indexer(
             hidden_states,
             positions,
@@ -2326,9 +2353,10 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        indexer_stream = self._qsa_indexer_stream
         overlap_indexer = (
             self.is_qsa
-            and self.alt_stream is not None
+            and indexer_stream is not None
             and get_is_capture_mode()
             # Graph breaks must stay off the decode overlap stream.
             and not is_in_breakable_cuda_graph()
@@ -2339,7 +2367,14 @@ class Qwen4ExpAttentionDecoderLayer(
             # Safe to overlap: the indexer reads only hidden_states/positions,
             # and writes QSA-private pool buffers.
             current_stream = torch.cuda.current_stream()
-            self.alt_stream.wait_stream(current_stream)
+            indexer_stream.wait_stream(current_stream)
+        # A HIP graph starts a forked branch sooner when it is captured first.
+        indexer_first = overlap_indexer and self.alt_stream is None
+        if indexer_first:
+            with torch.cuda.stream(indexer_stream):
+                topk_indices = self._compute_qsa_topk_indices(
+                    hidden_states, positions, forward_batch
+                )
 
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions,
@@ -2351,13 +2386,14 @@ class Qwen4ExpAttentionDecoderLayer(
             v = _kv_fp4_round_trip(v, self.head_dim)
 
         if overlap_indexer:
-            with torch.cuda.stream(self.alt_stream):
-                topk_indices = self._compute_qsa_topk_indices(
-                    hidden_states, positions, forward_batch
-                )
-            current_stream.wait_stream(self.alt_stream)
-            # Allocated on alt_stream, consumed by attention on the current
-            # stream; tell the caching allocator before alt_stream is reused.
+            if not indexer_first:
+                with torch.cuda.stream(indexer_stream):
+                    topk_indices = self._compute_qsa_topk_indices(
+                        hidden_states, positions, forward_batch
+                    )
+            current_stream.wait_stream(indexer_stream)
+            # Allocated on the side stream, consumed by attention on the current
+            # stream; tell the caching allocator before the side stream is reused.
             topk_indices.record_stream(current_stream)
             attention_kwargs["topk_indices"] = topk_indices
         elif self.is_qsa:

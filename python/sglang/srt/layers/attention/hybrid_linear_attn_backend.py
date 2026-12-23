@@ -14,6 +14,7 @@ from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
 from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
     fused_conv_window_scatter_with_mask,
     fused_mamba_state_scatter_with_mask,
+    fused_state_pairs_scatter_with_mask,
     scatter_mamba_states_after_mtp_verify,
     track_mamba_states_all_layers,
     track_mamba_states_if_needed,
@@ -2453,6 +2454,21 @@ def commit_ple_states_after_verify(
                 ngram_pool.intermediate_context.unsqueeze(0),
             )
         )
+
+    # verified on gfx1250 only; other GPUs scatter each state and index set by itself
+    if (
+        state_pairs
+        and is_gfx1250_supported()
+        and fused_state_pairs_scatter_with_mask(
+            state_pairs,
+            state_indices_tensor,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            src_indices_raw,
+        )
+    ):
+        return
 
     scatter = HybridLinearAttnBackend._scatter_speculative_state_with_mask
     for state, intermediate_state in state_pairs:

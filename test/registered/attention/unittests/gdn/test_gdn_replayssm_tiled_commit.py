@@ -1,23 +1,33 @@
-"""Tiled GDN ReplaySSM commit: bit for bit the stock compact commit, on SM 10.x where it is
-enabled."""
+"""Tiled GDN ReplaySSM commit: bit for bit the stock compact commit, on SM 10.x and gfx1250
+where it is enabled."""
 
 import sys
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import is_gfx1250_supported
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd")
+
+
+def _tiled_arch() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    if torch.version.hip is not None:
+        return is_gfx1250_supported()
+    return torch.cuda.get_device_capability()[0] == 10
+
 
 pytestmark = [
     pytest.mark.gpu,
     pytest.mark.skipif(
-        not torch.cuda.is_available()
-        or torch.version.hip is not None
-        or torch.cuda.get_device_capability()[0] != 10,
-        reason="the tiled commit is enabled on SM 10.x only",
+        not _tiled_arch(),
+        reason="the tiled commit is enabled on SM 10.x and gfx1250 only",
     ),
 ]
 
@@ -26,6 +36,16 @@ LAYERS, SLOTS, D, RING = 2, 12, 128, 16
 B = 4  # request rows of each case
 # (H, HV): HV / H = 4, and Qwen3.8 at TP1 (16 key / 48 value heads, HV / H = 3)
 HEADS = [(2, 8), (16, 48)]
+
+
+def _no_occupancy_floor(gdn):
+    """The small cases here are below the occupancy bounds: lift them."""
+    return mock.patch.multiple(
+        gdn,
+        _TILED_COMMIT_MIN_PROGRAMS_PER_SM=0,
+        _TILED_COMMIT_MIN_PROGRAMS_PER_SM_TRACK=0,
+        _TILED_COMMIT_GFX1250_MIN_PROGRAMS_PER_CU=0,
+    )
 
 
 def _cursor(values, *, strided: bool):
@@ -48,6 +68,7 @@ def _case(
     heads=HEADS[0],
     dtype=torch.bfloat16,
     rows_kind: str = "fold",
+    dim: int = D,
 ):
     """rows_kind "fold": every row folds below a full ring; "mixed": row 1 folds a full
     ring (its track snapshot spans the whole ring) and row 3 does not fold, so with track
@@ -58,16 +79,16 @@ def _case(
     def rand(*shape, scale):
         return (torch.randn(*shape, device=DEVICE, generator=gen) * scale).to(dtype)
 
-    state = rand(LAYERS, SLOTS, HV, D, D, scale=0.05)
+    state = rand(LAYERS, SLOTS, HV, dim, dim, scale=0.05)
     caches = dict(
-        d_cache=rand(LAYERS, SLOTS, HV, RING, D, scale=0.05),
-        k_cache=rand(LAYERS, SLOTS, H, RING, D, scale=0.09),
+        d_cache=rand(LAYERS, SLOTS, HV, RING, dim, scale=0.05),
+        k_cache=rand(LAYERS, SLOTS, H, RING, dim, scale=0.09),
         g_cache=-torch.rand(LAYERS, SLOTS, HV, RING, device=DEVICE, generator=gen)
         * 0.5,
-        d_residual_cache=rand(LAYERS, SLOTS, HV, RING, D, scale=1e-4)
+        d_residual_cache=rand(LAYERS, SLOTS, HV, RING, dim, scale=1e-4)
         if residual
         else None,
-        k_residual_cache=rand(LAYERS, SLOTS, H, RING, D, scale=1e-4)
+        k_residual_cache=rand(LAYERS, SLOTS, H, RING, dim, scale=1e-4)
         if residual
         else None,
     )
@@ -134,11 +155,7 @@ def test_tiled_equals_stock(seed, residual, track, strided, heads, dtype, rows_k
     )
     with mock.patch.object(gdn, "_use_tiled_commit", return_value=False):
         stock, stock_cur = _commit(gdn, state, caches, rows, cursors)
-    # this small case is below the occupancy bounds: lift them to run the tiled kernel
-    with (
-        mock.patch.object(gdn, "_TILED_COMMIT_MIN_PROGRAMS_PER_SM", 0),
-        mock.patch.object(gdn, "_TILED_COMMIT_MIN_PROGRAMS_PER_SM_TRACK", 0),
-    ):
+    with _no_occupancy_floor(gdn):
         assert gdn._use_tiled_commit(
             state, caches["d_cache"], caches["k_cache"], H, HV, D, D, B, track
         )
@@ -147,6 +164,47 @@ def test_tiled_equals_stock(seed, residual, track, strided, heads, dtype, rows_k
     for name in stock_cur:
         assert torch.equal(tiled_cur[name], stock_cur[name]), name
     assert not torch.equal(stock, state)  # the commit did fold
+
+
+@pytest.mark.skipif(torch.version.hip is None, reason="gfx1250 splits K into tiles")
+@pytest.mark.parametrize("dim", [64, 256])
+@pytest.mark.parametrize("track", [True, False])
+@pytest.mark.parametrize("rows_kind", ["fold", "mixed"])
+def test_k_split_of_other_widths_equals_stock(dim, track, rows_kind):
+    from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as gdn
+
+    H, HV = HEADS[0]
+    state, caches, rows, cursors = _case(
+        2, residual=True, track=track, rows_kind=rows_kind, dim=dim
+    )
+    with mock.patch.object(gdn, "_use_tiled_commit", return_value=False):
+        stock, stock_cur = _commit(gdn, state, caches, rows, cursors)
+    with _no_occupancy_floor(gdn):
+        assert gdn._use_tiled_commit(
+            state, caches["d_cache"], caches["k_cache"], H, HV, dim, dim, B, track
+        )
+        tiled, tiled_cur = _commit(gdn, state, caches, rows, cursors)
+    assert torch.equal(tiled.view(torch.int16), stock.view(torch.int16))
+    for name in stock_cur:
+        assert torch.equal(tiled_cur[name], stock_cur[name]), name
+
+
+@pytest.mark.skipif(torch.version.hip is None, reason="gfx1250's occupancy floor")
+@pytest.mark.parametrize("track", [True, False])
+def test_default_floor_keeps_one_request_on_the_stock_commit(track):
+    """Qwen3.8 at TP1 (36 layers, 16 key / 48 value heads) on the GPU's own CU count."""
+    from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as gdn
+
+    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
+        pytest.skip("the floor is per CU; the batches below are for 256")
+    H, HV = HEADS[1]
+    state = SimpleNamespace(dtype=torch.bfloat16, shape=(36, SLOTS, HV, D, D))
+    ring = torch.empty(1, RING, D, dtype=torch.bfloat16, device=DEVICE)
+    tiled = [
+        gdn._use_tiled_commit(state, ring, ring, H, HV, D, D, batch, track)
+        for batch in (1, 2, 24)
+    ]
+    assert tiled == [False, True, True]
 
 
 @pytest.mark.parametrize("seed", [0, 1])
@@ -159,10 +217,7 @@ def test_fp32_state_takes_the_stock_commit(seed, track):
     state = state.float()
     with mock.patch.object(gdn, "_use_tiled_commit", return_value=False):
         stock, stock_cur = _commit(gdn, state, caches, rows, cursors)
-    with (
-        mock.patch.object(gdn, "_TILED_COMMIT_MIN_PROGRAMS_PER_SM", 0),
-        mock.patch.object(gdn, "_TILED_COMMIT_MIN_PROGRAMS_PER_SM_TRACK", 0),
-    ):
+    with _no_occupancy_floor(gdn):
         assert not gdn._use_tiled_commit(
             state, caches["d_cache"], caches["k_cache"], H, HV, D, D, B, track
         )

@@ -389,6 +389,15 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
 
         self.assertIs(static_batch.mm_input_embeds, mm_input_embeds)
 
+    def test_static_batch_lengths_agree_on_host_and_device(self):
+        """The bucket pads tokens, not requests: a break that reads lengths from
+        the device copy sees what the host copy says."""
+        runner = _load_batch_runner(SimpleNamespace())
+        static_batch, _ = runner.load_batch(_three_token_extend(runner))
+
+        self.assertEqual(static_batch.seq_lens.tolist(), [8])
+        self.assertEqual(static_batch.seq_lens_cpu.tolist(), [8])
+
     def test_breakable_static_batch_carries_the_input_logprob_request(self):
         """A Breakable replay runs the logits processor on the static batch,
         which must ask it for what the raw batch asks."""

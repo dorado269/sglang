@@ -17,6 +17,10 @@ Replaces the router GEMM, ``topkGatingSoftmax`` and the shared-expert append:
   slot in its expert with an atomic on them and stores aiter's masked row
   ``slot + expert * M``; the rows and counts go to aiter (``register_qwen38_presort``),
   whose quant kernel derives the expert starts, so aiter's route + psum launch is skipped.
+* With an aiter that has the Qwen3.8 decode MoE front end (up to 128 rows): only the GEMM
+  runs here (no grid barrier), and the front end routes the same way from its logits,
+  builds the expert layout and quantizes the rows in one launch, so aiter's quant launch
+  is skipped too.
 
 Outputs ``topk_weights`` FP32 ``[M, 11]`` and ``topk_ids`` int32 ``[M, 11]``, the layout
 aiter ``fused_moe`` consumes after ``fused_append_shared_experts_with_weights``.
@@ -450,10 +454,29 @@ def routing_for_block(block, hidden_states: torch.Tensor):
         block._qwen38_router_counts = new_expert_counts(hidden_states.device)
     m = hidden_states.shape[0]
     # aiter's tiles depend on the width the experts are padded to.
-    align = _psumfold_align(m, block.experts.w13_weight.shape[1] // 2)
+    inter_dim = block.experts.w13_weight.shape[1] // 2
+    align = _psumfold_align(m, inter_dim)
     if align is not None:
         from aiter.ops.flydsl.grouped_moe_gfx1250 import register_qwen38_presort
 
+        geo = _frontend_geometry(m, inter_dim)
+        if geo is not None and geo["align"] == align and hidden_states.is_contiguous():
+            from aiter.ops.flydsl.kernels.moe_qwen38_frontend_gfx1250 import (
+                qwen38_moe_frontend,
+            )
+
+            fe = qwen38_moe_frontend(
+                qwen38_router_logits(hidden_states, gw, sw),
+                hidden_states,
+                block._shared_expert_scale(),
+                **geo,
+            )
+            register_qwen38_presort(fe)
+            return StandardTopKOutput(
+                topk_weights=fe["topk_weights"],
+                topk_ids=fe["topk_ids"],
+                router_logits=None,
+            )
         wts, ids, _, (rows, counts) = qwen38_router_topk(
             hidden_states,
             gw,
@@ -502,6 +525,62 @@ def _psumfold_align(m: int, inter_dim: int):
     if "inter_dim" in inspect.signature(tiles).parameters:
         return tiles(m, dtypes.fp8, inter_dim)[0]
     return tiles(m, dtypes.fp8)[0]
+
+
+@functools.lru_cache(maxsize=None)
+def _frontend_geometry(m: int, inter_dim: int):
+    """The A layout (wmma_rep, align, contiguous_m) aiter's decode MoE front end writes
+    for the grouped MoE call at m rows with experts inter_dim wide (as padded), or None
+    where that aiter has no front end for it."""
+    try:
+        from aiter import dtypes
+        from aiter.ops.flydsl.kernels import moe_qwen38_frontend_gfx1250 as fe
+    except ImportError:
+        return None
+    geometry = getattr(fe, "qwen38_frontend_geometry", None)
+    if (
+        geometry is None
+        or "inter_dim" not in inspect.signature(geometry).parameters
+        or m > fe.MAX_TOKENS
+    ):
+        return None
+    return geometry(m, dtypes.fp8, inter_dim)
+
+
+def qwen38_router_logits(x, gate_weight, shared_weight):
+    """The router logits ``[M, 528]`` FP32 alone: the GEMM launch of
+    ``qwen38_router_topk(fused=False)`` (routed logits BF16-rounded, the shared-gate
+    logit in column 512)."""
+    m = x.shape[0]
+    cfg, grid = _gemm_config(m)
+    logits = torch.empty((m, N_ROUTED + 16), dtype=torch.float32, device=x.device)
+    # Without DO_ROUTE neither the barrier counter nor the routing outputs are touched;
+    # placeholders of their dtypes.
+    ctr = torch.empty(2, dtype=torch.int64, device=x.device)
+    i32 = torch.empty(1, dtype=torch.int32, device=x.device)
+    _router_topk_kernel[(grid,)](
+        x,
+        gate_weight,
+        shared_weight,
+        logits,
+        ctr,
+        i32,
+        logits,
+        i32,
+        i32,
+        m,
+        HIDDEN,
+        x.stride(0),
+        1.0,
+        N_ROUTED=N_ROUTED,
+        TOPK=TOPK,
+        LOGIT_STRIDE=N_ROUTED + 16,
+        DO_GEMM=True,
+        DO_ROUTE=False,
+        SLOT_LAYOUT=gl.BlockedLayout([1, 1], [1, 32], [cfg["NUM_WARPS"], 1], [1, 0]),
+        **cfg,
+    )
+    return logits
 
 
 def clear_presort():

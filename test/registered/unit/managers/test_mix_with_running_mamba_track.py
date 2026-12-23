@@ -236,6 +236,11 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
                 h_dst, final_dst = plan[2], plan[5]
                 self.assertEqual(sorted(h_dst.tolist() + final_dst.tolist()), [donated])
 
+    def test_mixed_batch_lengths_agree_on_host_and_device(self):
+        batch, _ = self._mix(lazy=False)
+        self.assertEqual(batch.seq_lens.tolist(), [428, 40, 640, 203])
+        self.assertEqual(batch.seq_lens.tolist(), batch.seq_lens_cpu.tolist())
+
     def test_lazy_decode_tails_give_back_the_boundary_slot(self):
         batch, pool = self._mix(lazy=True)
         d0, d1 = batch.reqs[2], batch.reqs[3]

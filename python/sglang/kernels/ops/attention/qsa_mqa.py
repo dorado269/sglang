@@ -13,12 +13,15 @@ a CUDA graph.
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
+
+from sglang.srt.utils import is_gfx1250_supported, is_hip
 
 
 @triton.jit
@@ -46,6 +49,7 @@ def _qsa_mqa_prefill_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     RELATIVE: tl.constexpr,
+    ALIGNED: tl.constexpr = False,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -70,6 +74,14 @@ def _qsa_mqa_prefill_kernel(
         # over the block's key range, which can exceed the logits width when the
         # block straddles requests.
         num_tiles = tl.cdiv(end_max - start_min, BLOCK_N)
+        if ALIGNED:
+            # Rows of one start share their columns; a key tile inside every row's
+            # window then stores whole tile rows (16-byte vectors, the logits stride
+            # a multiple of 64) under the row mask alone.
+            uniform = (
+                tl.max(tl.where(row_valid, starts, start_min), axis=0) == start_min
+            )
+            end_min = tl.min(tl.where(row_valid, ends, keys), axis=0)
         for tile in range(pid_n, num_tiles, tl.num_programs(1)):
             offs_n = start_min + tile * BLOCK_N + tl.arange(0, BLOCK_N)
             k = tl.load(
@@ -78,17 +90,30 @@ def _qsa_mqa_prefill_kernel(
                 other=0.0,
             ).to(tl.bfloat16)
             reduced = _qsa_score_tile(q, k, BLOCK_M, HEADS) / score_scale
-            columns = offs_n[:, None] - starts[None, :]
-            valid = (
-                row_valid[None, :]
-                & (offs_n[:, None] >= starts[None, :])
-                & (offs_n[:, None] < ends[None, :])
-            )
-            tl.store(
-                Logits + offs_m[None, :].to(tl.int64) * stride_logits + columns,
-                reduced,
-                mask=valid,
-            )
+            interior = False
+            if ALIGNED:
+                interior = uniform & (start_min + (tile + 1) * BLOCK_N <= end_min)
+            if interior:
+                tile_columns = tile * BLOCK_N + tl.arange(0, BLOCK_N)
+                tl.store(
+                    Logits
+                    + offs_m[None, :].to(tl.int64) * stride_logits
+                    + tile_columns[:, None],
+                    reduced,
+                    mask=row_valid[None, :],
+                )
+            else:
+                columns = offs_n[:, None] - starts[None, :]
+                valid = (
+                    row_valid[None, :]
+                    & (offs_n[:, None] >= starts[None, :])
+                    & (offs_n[:, None] < ends[None, :])
+                )
+                tl.store(
+                    Logits + offs_m[None, :].to(tl.int64) * stride_logits + columns,
+                    reduced,
+                    mask=valid,
+                )
     else:
         # One key tile per program over all columns; columns outside a row's
         # window are -inf.
@@ -195,8 +220,29 @@ def _qsa_mqa_decode_kernel(
 # (BLOCK_M query rows at four heads, BLOCK_N keys, num_warps) of the prefill
 # kernel; fastest on MI455X (gfx1250) for 640-2560 rows over 12K-50K keys.
 _PREFILL_CONFIG = (32, 128, 4)
+# gfx1250, request-relative scoring: the config, the most key tiles per program,
+# and the fewest programs per multiprocessor the doubling of tiles per program
+# keeps (measured on MI455X: 1152 rows x 224 tiles -> 8 tiles per program,
+# 256 x 224 -> 4, 64 x 224 and 1024 x 16 -> 1).
+_PREFILL_TILES_CONFIG = (32, 128, 8)
+_PREFILL_TILES_MAX = 8
+_PREFILL_TILES_MIN_PROGRAMS_PER_SM = 7 / 4
+# gfx1250: relative logits rows padded to a multiple of this many columns
+# (256-byte rows) for the vector stores of whole tiles, which are slower than
+# masked stores on rows aligned to 64 or 128 bytes.
+_PREFILL_ALIGNED_COLUMNS = 64
 # Keys per decode program.
 _DECODE_BLOCK_N = 64
+
+
+@functools.lru_cache(maxsize=None)
+def _is_gfx1250() -> bool:
+    return is_hip() and is_gfx1250_supported()
+
+
+@functools.lru_cache(maxsize=None)
+def _num_sms(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 def _check_operands(q: torch.Tensor, k: torch.Tensor) -> None:
@@ -223,12 +269,27 @@ def _launch_prefill(
 ) -> None:
     rows, heads, head_dim = q.shape
     keys = k.shape[0]
-    block_m, block_n, num_warps = _PREFILL_CONFIG
+    tiles = relative and _is_gfx1250()
+    block_m, block_n, num_warps = _PREFILL_TILES_CONFIG if tiles else _PREFILL_CONFIG
     block_m = max(1, block_m * 4 // max(heads, 1))
     if heads & (heads - 1) or block_m * heads < 16:
         raise ValueError(f"Triton QSA prefill needs power-of-two heads, got {heads}")
     columns = logits.shape[1]
-    grid = (triton.cdiv(rows, block_m), triton.cdiv(columns, block_n))
+    grid_m = triton.cdiv(rows, block_m)
+    column_tiles = triton.cdiv(columns, block_n)
+    per_program = 1
+    extra = {}
+    if tiles:
+        min_programs = _PREFILL_TILES_MIN_PROGRAMS_PER_SM * _num_sms(q.device.index)
+        while (
+            per_program < _PREFILL_TILES_MAX
+            and grid_m * triton.cdiv(column_tiles, 2 * per_program) >= min_programs
+        ):
+            per_program *= 2
+        extra["num_stages"] = 1
+    # The relative kernel strides its program over the key tiles; the other
+    # mode takes one tile per program.
+    grid = (grid_m, triton.cdiv(column_tiles, per_program))
     _qsa_mqa_prefill_kernel[grid](
         q.contiguous(),
         k[:, 0].contiguous(),
@@ -244,7 +305,9 @@ def _launch_prefill(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         RELATIVE=relative,
+        ALIGNED=tiles and logits.stride(0) % _PREFILL_ALIGNED_COLUMNS == 0,
         num_warps=num_warps,
+        **extra,
     )
 
 
@@ -282,7 +345,8 @@ def triton_qsa_mqa_prefill_relative(
     score_scale: Optional[float] = None,
 ) -> torch.Tensor:
     """fp32 [rows, width] logits; ``[r, j]`` is row r's score for key
-    ``row_starts[r] + j``. Columns at or past a row's length are left unset."""
+    ``row_starts[r] + j``. Columns at or past a row's length are left unset.
+    On gfx1250 the rows are padded (``logits.stride(0)`` > ``width``)."""
     _check_operands(q, k)
     rows, keys = q.shape[0], k.shape[0]
     width = max(int(width), 1)
@@ -290,7 +354,13 @@ def triton_qsa_mqa_prefill_relative(
         return torch.full(
             (rows, width), -float("inf"), dtype=torch.float32, device=q.device
         )
-    logits = torch.empty((rows, width), dtype=torch.float32, device=q.device)
+    columns = width
+    if _is_gfx1250():
+        columns = (
+            triton.cdiv(width, _PREFILL_ALIGNED_COLUMNS) * _PREFILL_ALIGNED_COLUMNS
+        )
+    logits = torch.empty((rows, columns), dtype=torch.float32, device=q.device)
+    logits = logits[:, :width]
     _launch_prefill(
         q,
         k,

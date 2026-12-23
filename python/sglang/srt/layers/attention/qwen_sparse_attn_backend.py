@@ -1978,9 +1978,10 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         # Current-chunk K/V has already been committed to the cache above.
         pool = self.token_to_kv_pool
-        sequence_lens_tensor = torch.tensor(
-            sequence_lens, dtype=torch.int32, device=q.device
-        )
+        # The batch's device copy of seq_lens_cpu: uploading the host list would
+        # block on the stream in every layer. The two can differ in the verify
+        # modes, which return above.
+        sequence_lens_tensor = forward_batch.seq_lens.to(q.device, dtype=torch.int32)
         if save_kv_cache and fp4_kv is None:
             # Every selected token, prefix or new, is in the pool now, so read
             # it in place instead of packing each request's whole context per
@@ -2005,6 +2006,18 @@ class QwenSparseAttnBackend(AttentionBackend):
                 ]
             if slot_table.stride(-1) != 1:
                 slot_table = slot_table.contiguous()
+            # Write the caller's buffer when it has q's layout: a prefill graph
+            # copies any other result into it.
+            out = getattr(forward_batch, "_attn_output", None)
+            if (
+                out is not None
+                and out.dtype == q.dtype
+                and out.is_contiguous()
+                and out.numel() == q.numel()
+            ):
+                out = out.view(q.shape)
+            else:
+                out = None
             output = sparse_gqa_paged_prefill_triton(
                 q.contiguous(),
                 kv_layer.key(),
@@ -2015,6 +2028,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 sequence_lens_tensor,
                 layer.scaling,
                 max_q=max(extend_lens, default=1),
+                out=out,
             )
             return self._pad_extend_output(output, num_output_rows)
 
@@ -2084,6 +2098,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 cu_seqlens_k,
                 sequence_lens_tensor,
                 layer.scaling,
+                max_q=max(extend_lens, default=1),
             )
         return self._pad_extend_output(output, num_output_rows)
 

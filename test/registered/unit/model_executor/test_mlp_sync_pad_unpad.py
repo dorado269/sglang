@@ -262,6 +262,27 @@ class TestMlpSyncPadUnpad(CustomTestCase):
         # row count must match the real request count.
         self.assertEqual((fb.seq_lens - 1).shape[0], fb.batch_size)
 
+    def test_extend_padding_keeps_host_and_device_lengths_equal(self):
+        """An attention backend may read an extend batch's lengths from either
+        copy, whatever rows and tokens the padding adds."""
+        for lengths, bs in (([3, 4], 2), ([3, 4], 4), ([], 1)):
+            with self.subTest(lengths=lengths, bs=bs):
+                tokens = sum(lengths)
+                fb = ForwardBatch(
+                    forward_mode=ForwardMode.EXTEND,
+                    batch_size=len(lengths),
+                    input_ids=torch.arange(tokens),
+                    req_pool_indices=torch.arange(len(lengths)),
+                    seq_lens=torch.tensor(lengths, dtype=torch.int64),
+                    out_cache_loc=torch.arange(tokens),
+                    seq_lens_sum=tokens,
+                    positions=torch.arange(tokens),
+                    seq_lens_cpu=torch.tensor(lengths, dtype=torch.int64),
+                )
+                fb._pad_inputs_to_size(_mock_model_runner(), num_tokens=10, bs=bs)
+                self.assertEqual(fb.seq_lens.shape, (bs,))
+                self.assertEqual(fb.seq_lens.tolist(), fb.seq_lens_cpu.tolist())
+
     def test_extend_post_forward_drops_bucket_rows_of_full_hidden_states(self):
         """A chunked prefill padded to a DP-wide prefill-graph bucket returns only
         its real token rows: an EAGLE draft re-pads them to its own, smaller width."""

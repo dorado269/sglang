@@ -38,7 +38,15 @@ gfx1250,256,32,2560,6144,torch.float8_e4m3fn,flydsl,339,0,5.6423,flydsl_bpreshuf
 gfx1250,256,64,2560,6144,torch.float8_e4m3fn,flydsl,782,0,6.0867,flydsl_bpreshuffle_wmma_t64x128x512_mw1_nw4_nb3_sk4_cm1_cn1,330.76,2702.54,0.0
 gfx1250,256,128,2560,6144,torch.float8_e4m3fn,flydsl,750,0,6.9653,flydsl_bpreshuffle_wmma_t64x128x256_mw1_nw4_nb4_sk4_cm1_cn1,578.09,2465.15,0.0
 gfx1250,256,256,2560,6144,torch.float8_e4m3fn,flydsl,781,0,8.5076,flydsl_bpreshuffle_wmma_t64x128x512_mw1_nw4_nb3_sk2_cm1_cn1,946.57,2187.72,0.0
+gfx1250,256,320,2560,6144,torch.float8_e4m3fn,flydsl,612,0,8.68,flydsl_bpreshuffle_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn1,1159.72,2228.65,0.0
+gfx1250,256,352,2560,6144,torch.float8_e4m3fn,flydsl,612,0,8.8,flydsl_bpreshuffle_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn1,1258.29,2239.23,0.0
+gfx1250,256,384,2560,6144,torch.float8_e4m3fn,flydsl,612,0,9.04,flydsl_bpreshuffle_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn1,1336.24,2219.67,0.0
 gfx1250,256,512,2560,6144,torch.float8_e4m3fn,flydsl,780,0,9.8528,flydsl_bpreshuffle_wmma_t64x128x512_mw1_nw4_nb3_sk1_cm1_cn1,1634.68,2181.7,0.0
+gfx1250,256,576,2560,6144,torch.float8_e4m3fn,flydsl,780,0,10.72,flydsl_bpreshuffle_wmma_t64x128x512_mw1_nw4_nb3_sk1_cm1_cn1,1690.24,2073.62,0.0
+gfx1250,256,640,2560,6144,torch.float8_e4m3fn,flydsl,780,0,10.98,flydsl_bpreshuffle_wmma_t64x128x512_mw1_nw4_nb3_sk1_cm1_cn1,1833.58,2090.2,0.0
+gfx1250,256,704,2560,6144,torch.float8_e4m3fn,flydsl,780,0,11.17,flydsl_bpreshuffle_wmma_t64x128x512_mw1_nw4_nb3_sk1_cm1_cn1,1982.63,2119.21,0.0
+gfx1250,256,768,2560,6144,torch.float8_e4m3fn,flydsl,780,0,11.66,flydsl_bpreshuffle_wmma_t64x128x512_mw1_nw4_nb3_sk1_cm1_cn1,2071.97,2092.0,0.0
+gfx1250,256,832,2560,6144,torch.float8_e4m3fn,flydsl,1124,0,13.86,flydsl_bpreshuffle_wmma_t128x128x256_mw1_nw4_nb4_sk1_cm1_cn1,1888.34,1811.97,0.0
 gfx1250,256,1024,2560,6144,torch.float8_e4m3fn,flydsl,1120,0,14.2354,flydsl_bpreshuffle_wmma_t128x128x256_mw1_nw4_nb3_sk1_cm1_cn1,2262.84,1915.16,0.0
 gfx1250,256,2048,2560,6144,torch.float8_e4m3fn,flydsl,1376,0,20.1822,flydsl_bpreshuffle_wmma_t256x128x256_mw2_nw2_nb3_sk1_cm1_cn1,3192.15,1922.35,0.0
 gfx1250,256,4096,2560,6144,torch.float8_e4m3fn,flydsl,1416,0,30.0731,flydsl_bpreshuffle_wmma_t256x256x256_mw2_nw2_nb2_sk1_cm1_cn1,4284.53,2057.19,0.0

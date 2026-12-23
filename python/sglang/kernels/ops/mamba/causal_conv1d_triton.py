@@ -17,6 +17,7 @@ from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.utils import is_gfx1250_supported
 
 logger = logging.getLogger(__name__)
 
@@ -1544,6 +1545,11 @@ def causal_conv1d_update(
         stride_retrieve_parent_token_seq = stride_retrieve_parent_token_token = 0
 
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+    block_n, launch_kwargs = 256, {}
+    if dedup_conv_window and is_gfx1250_supported() and not compiling:
+        # At decode batches 256-channel programs leave most of gfx1250 idle. Channels are
+        # independent, so every tile gives the same bits.
+        block_n, launch_kwargs = 128, {"num_warps": 2}
 
     conv_state_storage, window_storage, out_storage = (
         conv_state,
@@ -1612,13 +1618,14 @@ def causal_conv1d_update(
         NP2_STATELEN=np2_statelen,
         NP2_SEQLEN=np2_seqlen,
         USE_PAD_SLOT=pad_slot_id is not None,
-        BLOCK_N=256,
+        BLOCK_N=block_n,
         SAVE_INTERMEDIATE=intermediate_conv_window is not None,
         HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=retrieve_next_token is not None,
         DEDUP_CONV_WINDOW=dedup_conv_window,
         NP2_WINDOW_COLS=(
             triton.next_power_of_2(seqlen + width - 2) if dedup_conv_window else 1
         ),
+        **launch_kwargs,
         **pdl_kwargs,
     )
     if unsqueeze:

@@ -67,6 +67,33 @@ def _jit_qsa_indexer_module(
 
 
 @cache_once
+def _jit_qsa_indexer_q_prep_store_from_module(
+    dtype: torch.dtype, out_dtype: torch.dtype, head_dim: int, is_neox_style: bool
+) -> Module:
+    """The q-prep kernels that skip stores below ``store_from``: a CTA or a warp
+    per token."""
+    args = make_cpp_args(
+        dtype, out_dtype, head_dim, is_neox_style, is_arch_support_pdl()
+    )
+    return load_jit(
+        "qsa_indexer_q_prep_store_from",
+        *args,
+        cuda_files=["attention/qsa_indexer.cuh"],
+        cuda_wrappers=[
+            ("q_prep", f"qsa_index_q_prep<{args}, true, false>"),
+            ("q_prep_token_warp", f"qsa_index_q_prep<{args}, true, true>"),
+        ],
+    )
+
+
+# Output heads the warp-per-token q prep takes (kQsaQPrepTokenWarpMaxHeads), and
+# the fewest tokens it is used for: one warp per token has a longer critical path
+# than a warp per head (MI455X: 0.96x at 2048 tokens, 1.09x at 3072, 1.58x at 8192).
+_Q_PREP_TOKEN_WARP_MAX_HEADS = 4
+_Q_PREP_TOKEN_WARP_MIN_TOKENS = 3072
+
+
+@cache_once
 def _jit_qsa_indexer_fused_module(
     dtype: torch.dtype, out_dtype: torch.dtype, head_dim: int, is_neox_style: bool
 ) -> Module:
@@ -158,6 +185,8 @@ def qsa_index_q_norm_rope_store(
     is_neox_style: bool,
     q_heads_padded: Optional[int] = None,
     out_dtype: Optional[torch.dtype] = None,
+    store_from: int = 0,
+    warp_per_token: bool = False,
 ) -> torch.Tensor:
     """
     Per-token fused index-Q prep.
@@ -182,6 +211,11 @@ def qsa_index_q_norm_rope_store(
                       (defaults to num_q_heads)
     out_dtype       : dtype of the returned Q (default qk.dtype), fp8 e4m3 when
                       the indexer cache is fp8
+    store_from      : raw-K / RoPE stores only to slots >= store_from (e.g. past
+                      the extend dump rows, which no request owns)
+    warp_per_token  : one warp per token (all heads, cos/sin loaded once) when
+                      q_heads_padded <= 4 and there are at least 3072 tokens;
+                      bit-identical outputs
 
     Returns
     -------
@@ -198,8 +232,21 @@ def qsa_index_q_norm_rope_store(
     q_out = torch.empty(
         (num_tokens, q_heads_padded, head_dim), dtype=out_dtype, device=qk.device
     )
-    module = _jit_qsa_indexer_module(qk.dtype, out_dtype, head_dim, is_neox_style)
-    module.q_prep(
+    if store_from or warp_per_token:
+        module = _jit_qsa_indexer_q_prep_store_from_module(
+            qk.dtype, out_dtype, head_dim, is_neox_style
+        )
+        q_prep = (
+            module.q_prep_token_warp
+            if warp_per_token
+            and q_heads_padded <= _Q_PREP_TOKEN_WARP_MAX_HEADS
+            and num_tokens >= _Q_PREP_TOKEN_WARP_MIN_TOKENS
+            else module.q_prep
+        )
+    else:
+        module = _jit_qsa_indexer_module(qk.dtype, out_dtype, head_dim, is_neox_style)
+        q_prep = module.q_prep
+    q_prep(
         qk,
         q_out,
         weight,
@@ -213,6 +260,7 @@ def qsa_index_q_norm_rope_store(
         num_q_heads,
         rotary_dim,
         eps,
+        store_from,
     )
     return q_out
 
