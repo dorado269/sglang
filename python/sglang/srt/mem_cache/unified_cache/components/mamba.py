@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import heapq
+import logging
 import math
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -65,6 +68,118 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 
+logger = logging.getLogger(__name__)
+
+
+class _HostOnlyStats:
+    """Counters of the host-only checkpoint copy path, logged once a minute from
+    the scheduler thread under SGLANG_LOG_MAMBA_HOST_ONLY_STATS. Host waits are
+    timed around the synchronize; device-to-host copy times come from the transfer
+    engine's timing events once they have completed."""
+
+    LOG_EVERY_S = 60.0
+
+    def __init__(self):
+        self._t_last_log = time.perf_counter()
+        self._pending_timings: list = []
+        self._reset()
+
+    def _reset(self) -> None:
+        self.copies = 0
+        self.finished = 0
+        self.parked = 0
+        self.parked_max = 0
+        self.submit_ms: list[float] = []
+        self.host_waits = 0
+        self.host_wait_ms: list[float] = []
+        self.wait_reasons: dict[str, int] = {}
+        self.reaps = 0
+        self.reap_waits = 0
+        self.reap_wait_ms = 0.0
+        self.forced_reaps = 0
+        self.copy_gpu_ms: list[float] = []
+
+    def submitted(self, completion, seconds: float) -> None:
+        self.submit_ms.append(seconds * 1e3)
+        if completion.timing_enabled:
+            self._pending_timings.append(
+                (completion.start_event, completion.finish_event)
+            )
+
+    def host_wait(self, done, *, reason: str) -> None:
+        t0 = time.perf_counter()
+        done.synchronize()
+        self.host_waits += 1
+        self.host_wait_ms.append((time.perf_counter() - t0) * 1e3)
+        self.wait_reasons[reason] = self.wait_reasons.get(reason, 0) + 1
+
+    def copied(self, *, finished: bool, parked: bool, parked_now: int) -> None:
+        self.copies += 1
+        self.finished += int(finished)
+        self.parked += int(parked)
+        self.parked_max = max(self.parked_max, parked_now)
+
+    def reaped(self, done, *, forced: bool) -> None:
+        self.reaps += 1
+        self.forced_reaps += int(forced)
+        if done.query():
+            return
+        t0 = time.perf_counter()
+        done.synchronize()
+        self.reap_waits += 1
+        self.reap_wait_ms += (time.perf_counter() - t0) * 1e3
+
+    def _drain_timings(self) -> None:
+        keep = []
+        for start, finish in self._pending_timings:
+            if finish.query():
+                self.copy_gpu_ms.append(start.elapsed_time(finish))
+            else:
+                keep.append((start, finish))
+        self._pending_timings = keep
+
+    @staticmethod
+    def _dist(xs: list[float]) -> str:
+        if not xs:
+            return "n=0"
+        s = sorted(xs)
+
+        def q(p: float) -> float:
+            return s[min(len(s) - 1, int(p * len(s)))]
+
+        return (
+            f"n={len(s)} sum={sum(s):.1f} p50={q(0.5):.3f} p90={q(0.9):.3f} "
+            f"p99={q(0.99):.3f} max={s[-1]:.3f}"
+        )
+
+    def maybe_log(self) -> None:
+        now = time.perf_counter()
+        if now - self._t_last_log < self.LOG_EVERY_S:
+            return
+        self._drain_timings()
+        logger.info(
+            "[mamba-host-only] window=%.0fs copies=%d finished=%d parked=%d "
+            "parked_max=%d submit_ms(%s) host_waits=%d %s host_wait_ms(%s) "
+            "reaps=%d forced=%d reap_waits=%d reap_wait_ms=%.1f copy_gpu_ms(%s)",
+            now - self._t_last_log,
+            self.copies,
+            self.finished,
+            self.parked,
+            self.parked_max,
+            self._dist(self.submit_ms),
+            self.host_waits,
+            self.wait_reasons,
+            self._dist(self.host_wait_ms),
+            self.reaps,
+            self.forced_reaps,
+            self.reap_waits,
+            self.reap_wait_ms,
+            self._dist(self.copy_gpu_ms),
+        )
+        self._t_last_log = now
+        self._reset()
+
+
 def branching_checkpoint_depth(
     full_kv_hit_length: int, mamba_boundary_len: int, checkpoint_grid: int
 ) -> Optional[int]:
@@ -82,6 +197,8 @@ class MambaComponent(TreeComponent):
     # Nothing parked, for the same subclasses (they reach _try_alloc_mamba_slot).
     _parked: Sequence = ()
     _step = 0
+    # No copy-path counters for the same subclasses.
+    _host_only_stats = None
 
     def __init__(
         self, cache: UnifiedRadixCache, params: CacheInitParams, slot: TreeSlot
@@ -119,6 +236,11 @@ class MambaComponent(TreeComponent):
         )
 
         self.host_only_checkpoint = host_only_mamba_checkpoint()
+        self._host_only_stats = (
+            _HostOnlyStats()
+            if self.host_only_checkpoint and envs.SGLANG_LOG_MAMBA_HOST_ONLY_STATS.get()
+            else None
+        )
         # (scheduler step, tracking slot, copy done event) of finished requests'
         # checkpoints still being copied to host; see reap_parked_slots.
         self._parked: list = []
@@ -317,6 +439,13 @@ class MambaComponent(TreeComponent):
             self._parked.append((self._step, slot.reshape(-1).clone(), done))
             insert_params.mamba_keep_idx = insert_params.mamba_host_src_keep_idx
             insert_params.mamba_host_parked = True
+        stats = self._host_only_stats
+        if stats is not None:
+            stats.copied(
+                finished=insert_params.mamba_host_src_freed,
+                parked=park,
+                parked_now=self.parked_slot_count(),
+            )
         insert_params.mamba_host_value = host_indices
         insert_params.mamba_host_src = None
 
@@ -328,13 +457,19 @@ class MambaComponent(TreeComponent):
         steps, not polling events, frees the same slots on every rank."""
         if not force:
             self._step += 1
+        stats = self._host_only_stats
+        if stats is not None and not force:
+            stats.maybe_log()
         if not self._parked:
             return
         keep = []
         storage, sub_pool = self._state()
         for step, slot, done in self._parked:
             if force or step <= self._step - 2:
-                done.synchronize()
+                if stats is None:
+                    done.synchronize()
+                else:
+                    stats.reaped(done, forced=force)
                 storage.free_state_slots(sub_pool, slot)
             else:
                 keep.append((step, slot, done))
@@ -374,6 +509,8 @@ class MambaComponent(TreeComponent):
             operation
         )
         transfers = controller._l2_transfers(write_host, write_device, write_pools)
+        stats = self._host_only_stats
+        t_submit = time.perf_counter() if stats is not None else 0.0
         # Without the WAR barrier (off by default on ROCm) the current stream does
         # not follow the forward stream, which may still be writing the source slot
         # (a chunk's tracked state is stashed before its result is processed).
@@ -384,12 +521,17 @@ class MambaComponent(TreeComponent):
             ),
         )
         done = completion.finish_event
+        if stats is not None:
+            stats.submitted(completion, time.perf_counter() - t_submit)
         if controller.kv_storage is not None:
             # A unified-pool page move reuses the slot's old bytes only after this read.
             controller.kv_storage.record_host_transfer(done, transfers, writes=False)
         if source_freed or self._host_waits_for_copy():
             # The slot is freed next, or nothing orders its next writer.
-            done.synchronize()
+            if stats is not None:
+                stats.host_wait(done, reason="freed" if source_freed else "unfenced")
+            else:
+                done.synchronize()
             return done
         # Loads of the host slot, and the next forward of a request that keeps the
         # slot, wait on the copy on the GPU; a parked slot is freed only after its
@@ -453,7 +595,12 @@ class MambaComponent(TreeComponent):
         if not inserted:
             if insert_params.mamba_host_copy_done is not None:
                 # Rare: the copy may still be writing the slot that is freed here.
-                insert_params.mamba_host_copy_done.synchronize()
+                if self._host_only_stats is not None:
+                    self._host_only_stats.host_wait(
+                        insert_params.mamba_host_copy_done, reason="unused"
+                    )
+                else:
+                    insert_params.mamba_host_copy_done.synchronize()
             self.free_host_values([insert_params.mamba_host_value])
 
     def _commit_host_only_checkpoint(
