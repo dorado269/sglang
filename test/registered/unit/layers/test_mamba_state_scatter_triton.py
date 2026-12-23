@@ -287,6 +287,41 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
                 self.assertFalse(torch.equal(results[0], before))
                 self.assertTrue(torch.equal(results[0], results[1]))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
+    def test_state_scatter_raw_indices_match_cast_path(self):
+        """As above for the dense scatter, with the rows a commit skips: a negative
+        step and a destination past the pool."""
+        torch.manual_seed(12)
+        device = torch.device("cuda")
+        layers, slots, dim, B, D = 2, 9, 1500, 6, 4
+        step = torch.randint(0, D, (B,), device=device, dtype=torch.int64)
+        step[1] = -1
+        dst_idx = torch.randperm(slots, device=device)[:B]
+        dst_idx[2] = slots
+        rows = torch.randperm(B, device=device)
+        for dtype in (torch.bfloat16, torch.int64):
+            src = torch.randint(-99, 99, (layers, B, D, dim), device=device).to(dtype)
+            before = torch.randint(100, 999, (layers, slots, dim), device=device)
+            before = before.to(dtype)
+            for dst_dtype in (torch.int64, torch.int32):
+                for src_rows in (None, rows, rows.to(torch.int32)):
+                    want = before.clone()
+                    for i in range(B):
+                        if i not in (1, 2):
+                            row = i if src_rows is None else int(rows[i])
+                            want[:, dst_idx[i]] = src[:, row, step[i]]
+                    for raw in (False, True):
+                        dst = before.clone()
+                        fused_mamba_state_scatter_with_mask(
+                            dst,
+                            src,
+                            dst_idx.to(dst_dtype),
+                            step,
+                            src_rows,
+                            raw_indices=raw,
+                        )
+                        self.assertTrue(torch.equal(dst, want), (dtype, raw))
+
 
 def _make_envelope_views(device="cpu"):
     """Envelope-strided conv/temporal views, exactly as the unified state view /

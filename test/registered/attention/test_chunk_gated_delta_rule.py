@@ -19,7 +19,7 @@ from sglang.kernels.ops.attention.fla.fused_recurrent import (
     fused_recurrent_gated_delta_rule,
 )
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
-from sglang.srt.utils import get_device, is_hip
+from sglang.srt.utils import get_device, is_gfx1250_supported, is_hip
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cuda_ci,
@@ -131,6 +131,130 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
         rounded_state = h_full[0, 1].float().unsqueeze(0).contiguous()
         run(64, rounded_state)
         self.assertFalse(torch.equal(rounded_state, full_state))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "XPU kernels take packed QKV")
+    def test_views_of_a_packed_qkv_row_are_read_in_place(self):
+        """q, k and v may be views of one [T, q | k | v] tensor: the output, the
+        per-chunk states and the final state must be bitwise those of packed copies,
+        and no view may be copied on the way."""
+        device = get_device()
+        Hk, Hv, D, lens = 16, 48, 128, (1, 63, 64, 200)
+        L = sum(lens)
+        torch.manual_seed(0)
+        # Rows of about unit norm: with larger keys the unnormalized rule overflows,
+        # and NaNs never compare equal.
+        packed = torch.randn(L, (2 * Hk + Hv) * D, device=device) * D**-0.5
+        packed = packed.to(torch.bfloat16)
+        views = [
+            part.view(1, L, heads, D)
+            for part, heads in zip(
+                torch.split(packed, [Hk * D, Hk * D, Hv * D], dim=-1), (Hk, Hk, Hv)
+            )
+        ]
+        self.assertFalse(any(x.is_contiguous() for x in views))
+        g = -torch.rand(1, L, Hv, dtype=torch.float32, device=device) * 0.5
+        beta = torch.rand(1, L, Hv, dtype=torch.bfloat16, device=device)
+        cu_seqlens = torch.tensor([0, *lens], device=device).cumsum(0)
+        state = torch.randn(len(lens), Hv, D, D, dtype=torch.bfloat16, device=device)
+
+        def run(q, k, v, use_qk_l2norm_in_kernel):
+            final_state = state.clone()
+            o, _, h = chunk_gated_delta_rule(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                initial_state=final_state,
+                initial_state_indices=torch.arange(len(lens), device=device),
+                cu_seqlens=cu_seqlens,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            )
+            return o, h, final_state
+
+        for normalize in (True, False):
+            with self.subTest(use_qk_l2norm_in_kernel=normalize):
+                expected = run(*(x.contiguous() for x in views), normalize)
+                for name, got, want in zip(
+                    ("output", "chunk states", "final state"),
+                    run(*views, normalize),
+                    expected,
+                ):
+                    self.assertTrue(torch.equal(got, want), name)
+
+        copied = []
+        make_contiguous = torch.Tensor.contiguous
+
+        def spy(x, *args, **kwargs):
+            if not x.is_contiguous():
+                copied.append(tuple(x.shape))
+            return make_contiguous(x, *args, **kwargs)
+
+        with patch.object(torch.Tensor, "contiguous", spy):
+            run(*views, True)
+        # Read in place on gfx1250; other GPUs get packed copies of the views.
+        self.assertEqual(len(copied), 0 if is_gfx1250_supported() else len(views))
+
+    def test_grouped_output_kernel_matches_fp64(self):
+        """The output kernel that shares q and k between three value heads sums in
+        another order than the generic one: both must be equally close to fp64, on
+        full and partial chunks of several sequences."""
+        device = get_device()
+        Hk, Hv, D, lens = 16, 48, 128, (1, 63, 64, 200)
+        L, NT = sum(lens), sum(-(-n // CHUNK_SIZE) for n in lens)
+        torch.manual_seed(0)
+        q, k = (
+            torch.nn.functional.normalize(
+                torch.randn(1, L, Hk, D, device=device), dim=-1
+            ).to(torch.bfloat16)
+            for _ in range(2)
+        )
+        v = torch.randn(1, L, Hv, D, dtype=torch.bfloat16, device=device)
+        h = torch.randn(1, NT, Hv, D, D, device=device).to(torch.bfloat16)
+        cu_seqlens = torch.tensor([0, *lens], device=device).cumsum(0)
+        # The kernel takes the gate summed up within each chunk.
+        g = chunk_local_cumsum(
+            -torch.rand(1, L, Hv, dtype=torch.float32, device=device) * 0.5,
+            chunk_size=CHUNK_SIZE,
+            cu_seqlens=cu_seqlens,
+        )
+        args = dict(q=q, k=k, v=v, h=h, g=g, cu_seqlens=cu_seqlens)
+        if not chunk_o._use_grouped_three_head(q, k, v, h, g, cu_seqlens, 64, NT):
+            self.skipTest("this GPU runs the generic output kernel")
+
+        expected = torch.empty(L, Hv, D, dtype=torch.float64, device=device)
+        chunk, start = 0, 0
+        for length in lens:
+            for lo in range(0, length, CHUNK_SIZE):
+                rows = slice(start + lo, start + min(lo + CHUNK_SIZE, length))
+                qs, ks = (
+                    x[0, rows]
+                    .double()
+                    .repeat_interleave(Hv // Hk, dim=1)
+                    .transpose(0, 1)
+                    for x in (q, k)
+                )
+                decay = g[0, rows].double().T
+                scores = (qs @ ks.transpose(1, 2)).tril() * (
+                    decay[:, :, None] - decay[:, None, :]
+                ).exp()
+                state = qs @ h[0, chunk].double().transpose(1, 2)
+                values = v[0, rows].double().transpose(0, 1)
+                out = state * decay.exp()[:, :, None] + scores @ values
+                expected[rows] = out.transpose(0, 1) * D**-0.5
+                chunk += 1
+            start += length
+
+        def error(grouped):
+            with patch.object(
+                chunk_o, "_use_grouped_three_head", lambda *a, **kw: grouped
+            ):
+                out = chunk_o.chunk_fwd_o(**args)[0].double()
+            return float((out - expected).norm() / expected.norm())
+
+        generic = error(False)
+        self.assertLess(generic, 1e-2)
+        self.assertLess(error(True), 1.05 * generic)
 
     @patch.object(chunk_o, "is_batch_invariant_mode_enabled", lambda: True)
     def test_short_sequence_output_independent_of_batchmates(self):

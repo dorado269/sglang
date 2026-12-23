@@ -79,7 +79,6 @@ def _hcg_down_kernel(
     BLK: ttgl.constexpr,
     ACC: ttgl.constexpr,
     BATCH: ttgl.constexpr,
-    Y_REG: ttgl.constexpr,
     BLK3: ttgl.constexpr,
 ):
     KS: ttgl.constexpr = HS // SPB
@@ -182,45 +181,25 @@ def _hcg_down_kernel(
     mask_m = offs_m < num_rows
     if PENDING:
         y_base = y_ptr + (k_base - branch * HS)
-        if Y_REG:
-            # The block output straight to registers (no LDS: 41 KB less per program).
-            kk = ttgl.arange(0, BK, layout=K3)
-            yrow = (
-                y_base
-                + offs_m[None, :, None].to(ttgl.int64) * stride_y
-                + kk[None, None, :]
-            )
-            ck_a = ttgl.arange(0, NKA, layout=C3)
-            ya3 = ttgl.load(
-                yrow + (ck_a * BK)[:, None, None], mask=mask_m[None, :, None], other=0.0
-            )
-            if NKB > 0:
-                ck_b = ttgl.arange(0, NKB, layout=C3)
-                yb3 = ttgl.load(
-                    yrow + ((NKA + ck_b) * BK)[:, None, None],
-                    mask=mask_m[None, :, None],
-                    other=0.0,
-                )
-        else:
-            y_a = ttgl.allocate_shared_memory(dt, [NKA, MR, BK], X_SMEM)
-            y_desc = cdna5.tdm.make_tensor_descriptor(
-                base=y_base,
-                shape=(NUM_K, num_rows, BK),
+        y_a = ttgl.allocate_shared_memory(dt, [NKA, MR, BK], X_SMEM)
+        y_desc = cdna5.tdm.make_tensor_descriptor(
+            base=y_base,
+            shape=(NUM_K, num_rows, BK),
+            strides=(BK, stride_y, 1),
+            block_shape=(NKA, MR, BK),
+            layout=X_SMEM,
+        )
+        cdna5.tdm.async_load(y_desc, [0, m0, 0], y_a)
+        if NKB > 0:
+            y_b = ttgl.allocate_shared_memory(dt, [NKB, MR, BK], X_SMEM_B)
+            y_desc_b = cdna5.tdm.make_tensor_descriptor(
+                base=y_base + NKA * BK,
+                shape=(NKB, num_rows, BK),
                 strides=(BK, stride_y, 1),
-                block_shape=(NKA, MR, BK),
-                layout=X_SMEM,
+                block_shape=(NKB, MR, BK),
+                layout=X_SMEM_B,
             )
-            cdna5.tdm.async_load(y_desc, [0, m0, 0], y_a)
-            if NKB > 0:
-                y_b = ttgl.allocate_shared_memory(dt, [NKB, MR, BK], X_SMEM_B)
-                y_desc_b = cdna5.tdm.make_tensor_descriptor(
-                    base=y_base + NKA * BK,
-                    shape=(NKB, num_rows, BK),
-                    strides=(BK, stride_y, 1),
-                    block_shape=(NKB, MR, BK),
-                    layout=X_SMEM_B,
-                )
-                cdna5.tdm.async_load(y_desc_b, [0, m0, 0], y_b)
+            cdna5.tdm.async_load(y_desc_b, [0, m0, 0], y_b)
         gp = ttgl.load(gp_ptr + offs_m * HC + branch, mask=mask_m, other=0.0)
     if BATCH:
         # The norm weight (2.5 KB) through plain loads, already in the tile layout (two TDM
@@ -263,8 +242,7 @@ def _hcg_down_kernel(
         # chunk, since the in-place writes and the next chunk's reads share an allocation).
         xa3 = x_a.load(layout=BLK3)
         if PENDING:
-            if not Y_REG:
-                ya3 = y_a.load(layout=BLK3)
+            ya3 = y_a.load(layout=BLK3)
             xa3 = (
                 xa3.to(ttgl.float32) + gate[None, :, None] * ya3.to(ttgl.float32)
             ).to(dt)
@@ -274,8 +252,7 @@ def _hcg_down_kernel(
         if NKB > 0:
             xb3 = x_b.load(layout=BLK3)
             if PENDING:
-                if not Y_REG:
-                    yb3 = y_b.load(layout=BLK3)
+                yb3 = y_b.load(layout=BLK3)
                 xb3 = (
                     xb3.to(ttgl.float32) + gate[None, :, None] * yb3.to(ttgl.float32)
                 ).to(dt)
@@ -616,20 +593,6 @@ def _hcg_up_kernel(
             )
 
 
-def down_switches(
-    mr: int, block_m: int, m: int, pending: bool, num_warps: int, y_reg_min_rows: int
-) -> dict:
-    """Constexpr switches of ``_hcg_down_kernel``: the batched form needs a full row tile; the
-    block output goes to registers from ``y_reg_min_rows`` rows (there the 32-wide deferred tile
-    needs the LDS to fit two programs per WGP; below it the registers cost more than they save)."""
-    full = mr == block_m
-    return dict(
-        BATCH=full,
-        Y_REG=full and pending and m >= y_reg_min_rows,
-        BLK3=ttgl.BlockedLayout([1, 1, 8], [1, 1, 32], [1, num_warps, 1], [2, 1, 0]),
-    )
-
-
 def up_layouts(
     block_m: int,
     block_j: int,
@@ -774,8 +737,11 @@ def down_layouts(
         [[bk, 8]], [block_m, bk], [1, 0]
     )  # per chunk
     blk = ttgl.BlockedLayout([1, 8], [1, 32], [num_warps, 1], [1, 0])
-    # One 16 x 16 output tile per program: every warp computes it (the WMMA work is small).
-    warp_bases = [[0, 0]] * (num_warps.bit_length() - 1)
+    # The 16 x 16 tiles of the output over the warps, columns first; warps left over repeat them.
+    log2_warps = num_warps.bit_length() - 1
+    warp_bases = [[0, 1 << i] for i in range((block_n // 16).bit_length() - 1)]
+    warp_bases += [[1 << i, 0] for i in range((block_m // 16).bit_length() - 1)]
+    warp_bases = (warp_bases + [[0, 0]] * log2_warps)[:log2_warps]
     acc = ttgl.amd.AMDWMMALayout(3, True, warp_bases, [], [16, 16, 32])
     return x_smem, w_smem, x_smem_b, w_smem_b, v_smem, a_smem, blk, acc
 
@@ -807,7 +773,6 @@ def launch_down(
     block_n,
     bk,
     num_warps,
-    y_reg_min_rows,
 ):
     num_k = hs // spb // bk
     nk = triton.next_power_of_2(num_k)
@@ -854,6 +819,7 @@ def launch_down(
         A_SMEM=a_smem,
         BLK=blk,
         ACC=acc,
-        **down_switches(mr, block_m, m, pending, num_warps, y_reg_min_rows),
+        BATCH=mr == block_m,
+        BLK3=ttgl.BlockedLayout([1, 1, 8], [1, 1, 32], [1, num_warps, 1], [2, 1, 0]),
         num_warps=num_warps,
     )

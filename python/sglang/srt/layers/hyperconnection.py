@@ -13,7 +13,7 @@ from sglang.kernels.ops.elementwise.hc_triton import (
     hc_mix_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
-from sglang.kernels.ops.gemm.hc_mix_opt import DEFER_MAX_ROWS as _HCX_DEFER_MAX_ROWS
+from sglang.kernels.ops.gemm.hc_mix_opt import MAX_ROWS as _HCX_MAX_ROWS
 from sglang.kernels.ops.gemm.hc_mix_opt import hc_mix_opt, hc_mix_opt_supported
 from sglang.kernels.ops.gemm.hc_mix_twopass import (
     hc_apply_inject as hc_twopass_apply_inject,
@@ -499,6 +499,7 @@ class GatedResidual(nn.Module):
             self.hc_count,
             self.hidden_size,
             inject_weight=inject,
+            pending=isinstance(prepared_norm, _PendingInject),
         ):
             return None
         pending = None
@@ -835,7 +836,7 @@ class GatedResidual(nn.Module):
             self._hcx_defer
             and isinstance(partials, _InjectLogits)
             and next_norm is not None
-            and 0 < block_output.shape[0] <= _HCX_DEFER_MAX_ROWS
+            and 0 < block_output.shape[0] <= _HCX_MAX_ROWS
             and not torch.compiler.is_compiling()
         ):
             # The next stage's hc_mix_opt writes the placeholder before any read of it.

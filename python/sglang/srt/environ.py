@@ -1261,8 +1261,8 @@ class Envs:
     # norm and the mix in the two Gluon kernels of hc_mix_opt, also at 65-384 rows
     # instead of torch.compile. Takes precedence over the two-pass mix.
     SGLANG_ROCM_HC_MIX_GLUON = EnvBool(False)
-    # On top of that, defer each combine with <= 128 rows into the next site's Gluon
-    # mix: 2-3 launches per site instead of 5.
+    # On top of that, defer each combine into the next site's Gluon mix: 2-3 launches per
+    # site instead of 5.
     SGLANG_ROCM_HC_COMBINE_DEFER = EnvBool(False)
     # HC mix sites with >= 2048 rows on HIP: a BLAS down projection and a Triton up
     # projection with the gate in its epilogue, instead of torch.compile.

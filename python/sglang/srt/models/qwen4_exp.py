@@ -326,6 +326,8 @@ def _prepare_ple_batch(
     tokens = input_ids[:processed_tokens]
     positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
     packed_query_start_loc = None
+    # Every row holds tokens_per_seq tokens, known without reading the lengths.
+    full_rows = False
 
     if mode.is_target_verify():
         assert forward_batch.spec_info is not None
@@ -338,10 +340,13 @@ def _prepare_ple_batch(
         sequence_count = processed_tokens // tokens_per_seq
         # Eager verify rows can be shorter than the row stride;
         # ignore the synthetic one-token lengths from DP attention's verify-as-EXTEND.
+        full_rows = not (
+            forward_batch.forward_mode.is_target_verify()
+            and forward_batch.extend_seq_lens is not None
+        )
         lengths = (
             forward_batch.extend_seq_lens[:sequence_count].long()
-            if forward_batch.forward_mode.is_target_verify()
-            and forward_batch.extend_seq_lens is not None
+            if not full_rows
             else torch.full(
                 (sequence_count,),
                 tokens_per_seq,
@@ -404,15 +409,20 @@ def _prepare_ple_batch(
         valid_rows = state_indices.ne(0)
         valid_tokens = valid_rows
     else:
-        valid_rows = lengths.ne(0) & state_indices.ne(0)
+        valid_rows = state_indices.ne(0)
+        if not full_rows:
+            valid_rows = lengths.ne(0) & valid_rows
         if out_cache_loc is not None and mode.is_target_verify():
             valid_rows = valid_rows & out_cache_loc[:processed_tokens].reshape(
                 sequence_count, tokens_per_seq
             ).ne(0).any(dim=1)
         state_indices = torch.where(valid_rows, state_indices, 0)
-        valid_tokens = (
-            token_offsets < lengths.index_select(0, req_indices)
-        ) & valid_rows.index_select(0, req_indices)
+        if full_rows:
+            valid_tokens = valid_rows[:, None].expand(-1, tokens_per_seq).reshape(-1)
+        else:
+            valid_tokens = (
+                token_offsets < lengths.index_select(0, req_indices)
+            ) & valid_rows.index_select(0, req_indices)
 
     intermediate_state_indices = None
     if mode.is_target_verify() and pp_spec_stable_rows_enabled():
@@ -429,6 +439,11 @@ def _prepare_ple_batch(
             # One token per decode row:
             # this view is the padded tensor the general path would materialize.
             padded = tokens.unsqueeze(1)
+        elif full_rows:
+            # Row-major and without gaps: the tokens already are the padded tensor.
+            padded = torch.where(
+                valid_tokens, tokens, tokens.new_full((), ngram_eos_token_id)
+            ).view(sequence_count, tokens_per_seq)
         else:
             padded = tokens.new_full(
                 (sequence_count, tokens_per_seq), ngram_eos_token_id

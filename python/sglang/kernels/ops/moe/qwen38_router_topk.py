@@ -23,6 +23,7 @@ aiter ``fused_moe`` consumes after ``fused_append_shared_experts_with_weights``.
 """
 
 import functools
+import inspect
 
 import torch
 import triton
@@ -448,7 +449,8 @@ def routing_for_block(block, hidden_states: torch.Tensor):
         counter = block._qwen38_router_counter = new_counter(hidden_states.device)
         block._qwen38_router_counts = new_expert_counts(hidden_states.device)
     m = hidden_states.shape[0]
-    align = _psumfold_align(m)
+    # aiter's tiles depend on the width the experts are padded to.
+    align = _psumfold_align(m, block.experts.w13_weight.shape[1] // 2)
     if align is not None:
         from aiter.ops.flydsl.grouped_moe_gfx1250 import register_qwen38_presort
 
@@ -479,7 +481,7 @@ def routing_for_block(block, hidden_states: torch.Tensor):
 
 
 @functools.lru_cache(maxsize=None)
-def _psumfold_align(m: int):
+def _psumfold_align(m: int, inter_dim: int):
     """Row alignment of aiter's fused route path at m rows when the router can hand it
     masked rows + counts (SGLANG_ROCM_MOE_ROUTER_SLOT_CLAIM on, an aiter with the quant
     kernel's tp_psum prefix and AITER_MOE_FUSED_ROUTE_PSUM_WIDE on, m * 11 within the fused
@@ -500,7 +502,10 @@ def _psumfold_align(m: int):
         and m * (TOPK + 1) <= agm._FUSED_ROUTE_PSUM_MAX_NUMEL
     ):
         return None
-    return agm.qwen38_presort_tiles(m, dtypes.fp8)[0]
+    tiles = agm.qwen38_presort_tiles
+    if "inter_dim" in inspect.signature(tiles).parameters:
+        return tiles(m, dtypes.fp8, inter_dim)[0]
+    return tiles(m, dtypes.fp8)[0]
 
 
 def clear_presort():

@@ -61,7 +61,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
-from sglang.srt.utils import is_hip, is_pin_memory_available
+from sglang.srt.utils import is_gfx1250_supported, is_hip, is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
@@ -1751,7 +1751,7 @@ def _reconstruct_ssm_from_tuples(
 class HybridLinearAttnBackend(AttentionBackend):
     """Manages a full and linear attention backend"""
 
-    # Off is main's cast path; __init__ turns it on for the ROCm Kimi-K3.1 master.
+    # Off is the cast path; __init__ turns it on where it is verified.
     conv_scatter_raw_indices: bool = False
 
     def window_capacity_children(self) -> list:
@@ -1770,9 +1770,10 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_layers = full_attn_layers
         self.full_attn_backend = full_attn_backend
         self.linear_attn_backend = linear_attn_backend
-        # uncast conv-window scatter indices are verified on ROCm only
-        self.conv_scatter_raw_indices = (
-            is_hip() and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        # uncast scatter indices are verified for Kimi-K3.1 on ROCm and on gfx1250
+        self.conv_scatter_raw_indices = is_hip() and (
+            is_gfx1250_supported()
+            or envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
         )
         self.attn_backend_list = [full_attn_backend, linear_attn_backend]
         self.token_to_kv_pool = full_attn_backend.token_to_kv_pool
@@ -2370,6 +2371,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 dst_indices_raw,
                 step_indices_raw,
                 src_indices_raw,
+                raw_indices=is_gfx1250_supported(),
             )
             return
 

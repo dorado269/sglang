@@ -12,6 +12,7 @@ from sglang.kernels.ops.quantization.fp4_compressed_kv import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
+from sglang.srt.utils import is_gfx1250_supported
 
 _H20_CONFIGS = [
     (32, (32, 8, 2)),
@@ -26,13 +27,31 @@ _L20_CONFIGS = [
     (512, (32, 4, 2)),
     (float("inf"), (16, 1, 2)),
 ]
+# gfx1250, 2048 selected tokens a row: K/V rows read from the pool or a packed
+# context, and a fresh prompt's own K/V rows.
+_GFX1250_CONFIGS = [
+    *_L20_CONFIGS[:3],
+    (float("inf"), (32, 2, 3)),
+]
+_GFX1250_FRESH_CONFIGS = [
+    *_L20_CONFIGS[:-1],
+    (float("inf"), (32, 1, 2)),
+]
 
 
-def _get_best_config(total_q: int):
+@functools.lru_cache(maxsize=None)
+def _config_table(fresh: bool):
+    if is_gfx1250_supported():
+        return _GFX1250_FRESH_CONFIGS if fresh else _GFX1250_CONFIGS
+    return _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
+
+
+def _get_best_config(total_q: int, *, fresh: bool = False):
+    """(BLOCK_N, num_warps, num_stages) for ``total_q`` query rows; ``fresh``:
+    the K/V rows are the prompt's own, with no cached prefix."""
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
-    table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
-    return next(cfg for limit, cfg in table if total_q <= limit)
+    return next(cfg for limit, cfg in _config_table(fresh) if total_q <= limit)
 
 
 @triton.jit
@@ -136,7 +155,7 @@ def sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen_k, indices, cu_seqlens, 
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q)
+    block_n, warps, stages = _get_best_config(total_q, fresh=True)
     out = torch.empty_like(q)
     _sparse_gqa_prefill[(max_seqlen_k, (cu_seqlens.shape[0] - 1) * num_kv_heads)](
         q,
@@ -697,10 +716,7 @@ _BLOCK_RATIO = 4
 
 
 def qsa_block_rows_enabled() -> bool:
-    return (
-        envs.SGLANG_QWEN38_OPT_SPARSE_BLOCKS.get()
-        and _block_rows_reach_splitk()
-    )
+    return envs.SGLANG_QWEN38_OPT_SPARSE_BLOCKS.get() and _block_rows_reach_splitk()
 
 
 @functools.lru_cache(maxsize=1)
@@ -710,7 +726,11 @@ def _block_rows_reach_splitk() -> bool:
     # FlyDSL decode (gfx950) applies first.
     from sglang.srt.utils.device import is_gfx95_supported, is_hip
 
-    return is_hip() and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get() and not is_gfx95_supported()
+    return (
+        is_hip()
+        and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get()
+        and not is_gfx95_supported()
+    )
 
 
 def qsa_block_rows(block_indices: torch.Tensor) -> torch.Tensor:
@@ -1551,7 +1571,9 @@ def _mtp_capture_kernel(
         tail_start = (seq // RATIO) * RATIO
         expanded_end = tl.minimum(tail_start, BLOCK_TOPK * RATIO)
         block = tl.load(
-            TopK + anchor * stride_topk + cols // RATIO, mask=cols < expanded_end, other=-1
+            TopK + anchor * stride_topk + cols // RATIO,
+            mask=cols < expanded_end,
+            other=-1,
         )
         tail = tail_start + cols - expanded_end
         position = block * RATIO + cols % RATIO

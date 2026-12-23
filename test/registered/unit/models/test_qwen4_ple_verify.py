@@ -102,6 +102,26 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
                 )
                 self.assertEqual(case.batch.ngram_context[-1, -3:].tolist(), [17] * 3)
 
+    def test_full_rows_match_the_general_layout(self):
+        """Without lengths every row is known to be full; the fields must be those the
+        general layout gives when the lengths say so."""
+        for pp_spec in (False, True):
+            for padding_slot, with_cache_loc in ((-1, True), (5, True), (-1, False)):
+                args = (padding_slot, with_cache_loc)
+                with (
+                    self.subTest(pp_spec=pp_spec, args=args),
+                    self._case(pp_spec, None, *args) as full,
+                    self._case(pp_spec, [3, 3, 3], *args) as general,
+                ):
+                    for name in full.batch.__struct_fields__:
+                        got = getattr(full.batch, name)
+                        want = getattr(general.batch, name)
+                        if isinstance(want, torch.Tensor):
+                            self.assertEqual(got.dtype, want.dtype, name)
+                            self.assertTrue(torch.equal(got, want), name)
+                        else:
+                            self.assertEqual(got, want, name)
+
     def test_decode_padding_keeps_dummy_state_in_both_paths(self):
         for fast in (False, True):
             for padding_slot in (-1, 5):

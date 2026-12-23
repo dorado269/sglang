@@ -272,6 +272,7 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     src_step_size,
     dst_req_size,
     BLOCK_SIZE: tl.constexpr,
+    SRC_IS_ROW: tl.constexpr = False,
 ):
     """
     Fused gather-scatter kernel with built-in masking.
@@ -298,7 +299,10 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     # Load destination index
     dst_idx = tl.load(dst_indices_raw_ptr + pid_req).to(tl.int64)
 
-    src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
+    if SRC_IS_ROW:
+        src_idx = pid_req.to(tl.int64)
+    else:
+        src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
 
     # Bounds check to avoid illegal memory access
     if not (
@@ -346,12 +350,32 @@ def _prepare_src_rows(src: torch.Tensor | None, steps: torch.Tensor) -> torch.Te
     return src.to(torch.int32).contiguous()
 
 
+def _scatter_indices(dst, steps, src, raw: bool):
+    """The scatters' index operands, and whether each request is its own source row.
+
+    The kernels widen whatever integer type they load, so ``raw`` hands them 1-D
+    contiguous int32 / int64 indices as they are; else they are cast to int32 first."""
+    if not (raw and all(_is_raw_index(t) for t in (dst, steps, src))):
+        dst = dst.to(torch.int32).contiguous()
+        steps = steps.to(torch.int32).contiguous()
+        return dst, steps, _prepare_src_rows(src, steps), False
+    if src is None:
+        # unread with SRC_IS_ROW; the kernel only needs a valid pointer
+        return dst, steps, steps, True
+    if src.shape != steps.shape:
+        raise ValueError(
+            f"source indices length mismatch: {src.shape=} vs {steps.shape=}"
+        )
+    return dst, steps, src, False
+
+
 def fused_mamba_state_scatter_with_mask(
     dst: torch.Tensor,  # [num_layers, cache_size, *state_shape]
     src: torch.Tensor,  # [num_layers, spec_size, draft_tokens, *state_shape]
     dst_indices_raw: torch.Tensor,  # [total_requests] - raw indices (e.g., state_indices_tensor)
     step_indices_raw: torch.Tensor,  # [total_requests] - raw step indices (step >= 0 means valid)
     src_indices_raw: torch.Tensor | None = None,  # [total_requests] - scratch rows
+    raw_indices: bool = False,
 ):
     """
     Fully fused gather-scatter with built-in masking for mamba state updates.
@@ -368,6 +392,8 @@ def fused_mamba_state_scatter_with_mask(
         src: Source tensor [num_layers, spec_size, draft_tokens, *state_shape]
         dst_indices_raw: Raw destination indices for all requests [total_requests]
         step_indices_raw: Raw step indices; entry >= 0 means valid [total_requests]
+        raw_indices: Read 1-D contiguous int32 / int64 indices without the int32 copies
+            and the scratch-row ``arange``; verified on ROCm only, so callers set it there
     """
     total_requests = step_indices_raw.shape[0]
     if total_requests == 0:
@@ -415,10 +441,9 @@ def fused_mamba_state_scatter_with_mask(
     dst_layer_stride = dst.stride(0)
     dst_req_stride = dst.stride(1)
 
-    # Ensure indices are int32 and contiguous
-    dst_indices_raw = dst_indices_raw.to(torch.int32).contiguous()
-    step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
-    src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
+    dst_indices_raw, step_indices_raw, src_indices_raw, src_is_row = _scatter_indices(
+        dst_indices_raw, step_indices_raw, src_indices_raw, raw_indices
+    )
 
     _require_entry_contiguous(dst, 2, "fused_mamba_state_scatter_with_mask")
     _require_entry_contiguous(src, 3, "fused_mamba_state_scatter_with_mask", "src")
@@ -445,6 +470,7 @@ def fused_mamba_state_scatter_with_mask(
         src_step_size,
         dst_req_size,
         BLOCK_SIZE=BLOCK_SIZE,
+        SRC_IS_ROW=src_is_row,
     )
 
 
@@ -585,24 +611,9 @@ def fused_conv_window_scatter_with_mask(
     # (unlike the dense scatter).
     _require_entry_contiguous(dst, 2, "fused_conv_window_scatter_with_mask")
 
-    src_is_row = False
-    if raw_indices and all(
-        _is_raw_index(t) for t in (dst_indices_raw, step_indices_raw, src_indices_raw)
-    ):
-        # the kernel widens whatever integer type it loads
-        src_is_row = src_indices_raw is None
-        if src_is_row:
-            # unread with SRC_IS_ROW; the kernel only needs a valid pointer
-            src_indices_raw = step_indices_raw
-        elif src_indices_raw.shape != step_indices_raw.shape:
-            raise ValueError(
-                f"source indices length mismatch: {src_indices_raw.shape=} vs "
-                f"{step_indices_raw.shape=}"
-            )
-    else:
-        dst_indices_raw = dst_indices_raw.to(torch.int32).contiguous()
-        step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
-        src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
+    dst_indices_raw, step_indices_raw, src_indices_raw, src_is_row = _scatter_indices(
+        dst_indices_raw, step_indices_raw, src_indices_raw, raw_indices
+    )
 
     BLOCK_SIZE = 1024
     grid = (total_requests, num_layers, triton.cdiv(elem_per_entry, BLOCK_SIZE))
@@ -876,6 +887,7 @@ def scatter_mamba_states_after_mtp_verify(
             state_indices_tensor,
             last_correct_step_indices,
             src_indices_raw,
+            raw_indices=conv_raw_indices,
         )
         if mamba_track_indices is not None:
             assert mamba_steps_to_track is not None
@@ -885,6 +897,7 @@ def scatter_mamba_states_after_mtp_verify(
                 mamba_track_indices,
                 mamba_steps_to_track,
                 src_indices_raw,
+                raw_indices=conv_raw_indices,
             )
 
     scatter_conv_windows_after_mtp_verify(

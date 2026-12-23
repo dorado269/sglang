@@ -32,6 +32,8 @@ def recompute_w_u_fwd_kernel(
     cu_seqlens,
     chunk_indices,
     T,
+    stride_v_t,
+    stride_v_h,
     H: tl.constexpr,
     Hg: tl.constexpr,
     K: tl.constexpr,
@@ -80,7 +82,7 @@ def recompute_w_u_fwd_kernel(
     for i_v in range(tl.cdiv(V, BV)):
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = m_t[:, None] & (o_v[None, :] < V)
-        p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
+        p_v = v + i_h * stride_v_h + (bos + o_t[:, None]) * stride_v_t + o_v[None, :]
         p_u = u + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
         b_v = tl.load(p_v, mask=m_v, other=0.0)
         b_vb = (b_v * b_beta[:, None]).to(b_v.dtype)
@@ -121,7 +123,9 @@ def recompute_w_u_fwd(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     BK = 64
     BV = 64
-    u = torch.empty_like(v)
+    # v is read by its strides, so it may be one part of a packed QKV row.
+    assert v.stride(-1) == 1 and (B == 1 or v.is_contiguous())
+    u = torch.empty(v.shape, dtype=v.dtype, device=v.device)
     w = k.new_empty(B, T, H, K)
     head_major = use_gfx115_kernels()
     recompute_w_u_fwd_kernel[(B * H, NT) if head_major else (NT, B * H)](
@@ -136,6 +140,8 @@ def recompute_w_u_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         T=T,
+        stride_v_t=v.stride(1),
+        stride_v_h=v.stride(2),
         H=H,
         Hg=Hg,
         K=K,

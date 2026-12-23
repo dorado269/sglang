@@ -36,11 +36,6 @@ import triton.language as tl
 # Up to here the split-K down kernel beats the old path (47 vs 60 us per stage at 350 rows);
 # from 512 rows on the old path's BLAS GEMMs win (52 vs 61 us).
 MAX_ROWS = 384
-# Up to here the combine is deferred into the next stage's mix (SGLANG_ROCM_HC_COMBINE_DEFER).
-# With the block output in registers (Y_REG_MIN_ROWS) the 32-wide deferred down kernel takes
-# 127 KB of LDS, two programs per WGP; that beats the separate inject kernel by 0.8-1.0 us per
-# stage at 49-96 rows and ties at 128.
-DEFER_MAX_ROWS = 128
 
 
 def _split_pow2(n: int) -> tuple[int, int]:
@@ -186,17 +181,14 @@ def _hcx_reduce_kernel(
 _CFG = dict(
     RC=64,
     BK=256,
-    SPB=2,
-    BLOCK_N=16,
-    # 32-wide N blocks halve the N blocks' re-reads of the residual tile (and the block output
-    # with the deferred combine); they lose at 1-3 rows. At 33+ rows with the deferred combine
-    # they need Y_REG_MIN_ROWS (171 -> 127 KB of LDS per program, one wave).
-    BLOCK_N_WIDE=32,
-    WIDE_ROWS=((4, MAX_ROWS),),
-    DOWN_BLOCK_M=16,
+    # Down tiles: (from this many rows on, splits per branch, N block, row block). A program
+    # loads N block x K split of weights and row block x K split of activations, and every N
+    # block loads the activations again: a wide, shallow tile reads the least. The up kernel
+    # can only reduce a power of two of splits (UP_REDUCE_MAX_ROWS), hence 2 splits per
+    # branch for few rows. Above 96 rows, 16-row tiles are more programs than the GPU holds
+    # at once (three per WGP).
+    DOWN_TILES=((1, 2, 16, 16), (4, 2, 32, 16), (9, 5, 64, 16), (97, 5, 64, 32)),
     DOWN_WARPS=4,
-    # From here the down kernel holds the block output in registers instead of LDS.
-    Y_REG_MIN_ROWS=33,
     # Up to here the up kernel reduces the down partials itself; above, the reduce kernel does.
     UP_REDUCE_MAX_ROWS=8,
     # 8 x 64 blocks: 2.4-2.8 us vs 3.0-3.2 at 16 x 64.
@@ -204,28 +196,52 @@ _CFG = dict(
     RED_BLOCK_R=64,
     RED_WARPS=4,
     BLOCK_J=16,
-    UP_BLOCK_M=16,
-    # Above LARGE_ROWS the up kernel takes 32-row blocks (fewer programs re-reading w_up):
-    # -0.3 to -0.6 us per stage at 49-64 rows, neutral at 33-48.
-    UP_BLOCK_M_LARGE=32,
-    LARGE_ROWS=48,
+    # Row blocks of the up kernel: (from this many rows on, rows). Larger blocks are fewer
+    # programs re-reading w_up; above 96 rows a grid of 32-row blocks (two programs per WGP)
+    # no longer fits on the GPU at once.
+    UP_BLOCK_M=((1, 16), (49, 32), (97, 64)),
     UP_WARPS=4,
 )
 
 
+def _split_ok(hs: int, spb: int, bk: int) -> bool:
+    if hs % (spb * bk):
+        return False
+    try:
+        _split_pow2(hs // spb // bk)
+    except ValueError:
+        return False
+    return True
+
+
+def _down_tile(rows: int, hs: int, c: dict) -> tuple[int, int, int] | None:
+    """The last of ``DOWN_TILES`` for this many rows whose splits fit the hidden size."""
+    fit = [
+        tile
+        for lo, *tile in c["DOWN_TILES"]
+        if lo <= rows and _split_ok(hs, tile[0], c["BK"])
+    ]
+    return tuple(fit[-1]) if fit else None
+
+
 def _shape_ok(hs: int, r: int, c: dict) -> bool:
     try:
-        _split_pow2(hs // c["SPB"])
         _split_pow2(r)
     except ValueError:
         return False
     return (
-        hs % c["SPB"] == 0
-        and (hs // c["SPB"]) % c["BK"] == 0
+        _down_tile(1, hs, c) is not None
         and hs % c["BLOCK_J"] == 0
         and r % c["RED_BLOCK_R"] == 0
         and r % c["RC"] == 0
     )
+
+
+def _holds_combine(rows: int, hs: int, r: int, ni: int, c: dict) -> bool:
+    """Whether the down kernel can write a deferred combine: N block i stores chunk i of
+    the combined residual, so there must be a block for every chunk."""
+    spb, block_n, _ = _down_tile(rows, hs, c)
+    return triton.cdiv(r, block_n) + (1 if ni else 0) >= hs // spb // c["BK"]
 
 
 def hc_mix_opt_supported(
@@ -236,7 +252,9 @@ def hc_mix_opt_supported(
     hc: int,
     hs: int,
     inject_weight: torch.Tensor | None = None,
+    pending: bool = False,
 ) -> bool:
+    """``pending``: the call is to apply a deferred combine as well."""
     k = hc * hs
     r = w_down.shape[0]
     return (
@@ -256,12 +274,16 @@ def hc_mix_opt_supported(
         and hc & (hc - 1) == 0
         and _shape_ok(hs, r, _CFG)
         and (
+            not pending
+            or _holds_combine(x.shape[0], hs, r, inject_weight is not None, _CFG)
+        )
+        and (
             inject_weight is None
             or (
                 inject_weight.shape == (hc, k)
                 and inject_weight.dtype == x.dtype
                 and inject_weight.is_contiguous()
-                and hc <= min(_CFG["BLOCK_N"], _CFG["BLOCK_N_WIDE"])
+                and hc <= min(block_n for _, _, block_n, _ in _CFG["DOWN_TILES"])
             )
         )
     )
@@ -291,11 +313,9 @@ def hc_mix_opt(
     m, k = x.shape
     r = w_down.shape[0]
     ni = hc if inject_weight is not None else 0
-    spb = c["SPB"]
+    spb, block_n, down_bm = _down_tile(m, hs, c)
     s = hc * spb
     s_p2 = triton.next_power_of_2(s)
-    wide = any(lo <= m <= hi for lo, hi in c["WIDE_ROWS"])
-    block_n = c["BLOCK_N_WIDE"] if wide else c["BLOCK_N"]
     nb_down = triton.cdiv(r, block_n)
     nb = nb_down + (1 if ni else 0)
     np_ = nb * block_n
@@ -311,12 +331,10 @@ def hc_mix_opt(
         assert h.stride(-1) == 1 and y.stride(-1) == 1 and gp.is_contiguous()
     else:
         h, y, gp = x, x, part
-    down_bm = c["DOWN_BLOCK_M"]
     down_grid = (nb, s, triton.cdiv(m, down_bm))
     from sglang.kernels.ops.gemm.hc_mix_gluon import launch_down, launch_up
 
-    # N block i stores chunk i of the combined residual.
-    assert pending is None or nb >= hs // spb // c["BK"]
+    assert pending is None or _holds_combine(m, hs, r, ni, c)
     launch_down(
         down_grid,
         h,
@@ -343,7 +361,6 @@ def hc_mix_opt(
         block_n=block_n,
         bk=c["BK"],
         num_warps=c["DOWN_WARPS"],
-        y_reg_min_rows=c["Y_REG_MIN_ROWS"],
     )
     reduce_in_up = m <= c["UP_REDUCE_MAX_ROWS"]
     if reduce_in_up:
@@ -375,7 +392,7 @@ def hc_mix_opt(
             BLOCK_R=red_br,
             num_warps=c["RED_WARPS"],
         )
-    up_bm = c["UP_BLOCK_M_LARGE"] if m > c["LARGE_ROWS"] else c["UP_BLOCK_M"]
+    up_bm = [block_m for lo, block_m in c["UP_BLOCK_M"] if lo <= m][-1]
     up_grid = (hs // c["BLOCK_J"], triton.cdiv(m, up_bm))
     launch_up(
         up_grid,

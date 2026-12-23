@@ -52,6 +52,9 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
             raise unittest.SkipTest("SGLANG_USE_AITER was disabled at import")
         cls.module = qwen3_5
         cls.gdn_cls = qwen3_5.Qwen3_5GatedDeltaNet
+        # gfx1250's FP8 GEMM does not serve TP4's 32 b / a columns: that projection stays
+        # BF16 there and nothing is packed.
+        cls.tp_sizes = (2,) if qwen3_5._is_gfx1250 else (2, 4)
 
     def make_gdn(self, tp, pp_size=1, model_type="qwen3_5_moe_text", processed=True):
         gdn = types.SimpleNamespace(
@@ -87,13 +90,14 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
         return gdn
 
     def test_fp8_dispatch_matches_separate_projections(self):
+        max_rows = self.module._PACKED_FP8_IN_PROJ_MAX_ROWS
         torch.manual_seed(42)
-        for tp in (2, 4):
+        for tp in self.tp_sizes:
             gdn = self.make_gdn(tp)
             self.assertIsNotNone(gdn._fused_in_proj_scale)
             self.assertEqual(gdn._fused_in_proj_weight.shape[0] % 64, 0)
             self.assertTrue(gdn._fused_fp8_in_proj_sources_valid())
-            for m in (1, 4, 33, 64, 65, 300):
+            for m in (1, 4, 33, 64, 65, 300, max_rows, max_rows + 1):
                 with self.subTest(tp=tp, tokens=m):
                     x = torch.randn(m, 4096, device="cuda", dtype=torch.bfloat16)
                     expected = (gdn.in_proj_qkvz(x)[0], gdn.in_proj_ba(x)[0])
@@ -105,13 +109,13 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
                             self.assertLess(
                                 (error / reference.float().norm()).item(), 0.008
                             )
-                    if m > 64:
+                    if m > max_rows:
                         self.assertTrue(
                             all(torch.equal(a, b) for a, b in zip(got, expected))
                         )
 
     def test_replaced_parameters_disable_cached_projection(self):
-        gdn = self.make_gdn(4)
+        gdn = self.make_gdn(self.tp_sizes[-1])
         gdn.in_proj_ba.weight = torch.nn.Parameter(
             gdn.in_proj_ba.weight.clone(), requires_grad=False
         )
@@ -122,7 +126,7 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
         self.assertTrue(all(torch.equal(a, b) for a, b in zip(got, expected)))
 
     def test_pipeline_parallel_keeps_original_projections(self):
-        gdn = self.make_gdn(4, pp_size=2)
+        gdn = self.make_gdn(self.tp_sizes[-1], pp_size=2)
         self.assertIsNone(gdn._fused_in_proj_weight)
 
     def test_fp8_packing_model_types(self):
@@ -133,7 +137,7 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
             ("other_text_model", False),
         ):
             with self.subTest(model_type=model_type):
-                gdn = self.make_gdn(4, model_type=model_type)
+                gdn = self.make_gdn(self.tp_sizes[-1], model_type=model_type)
                 self.assertEqual(gdn._fused_in_proj_weight is not None, supported)
                 self.assertEqual(gdn._fused_in_proj_scale is not None, supported)
                 self.assertEqual(hasattr(gdn, "_derived_weight_cache_error"), supported)
@@ -143,7 +147,9 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
         # input_scale and transposes the weights; the capture hook packs later.
         for model_type in ("qwen3_5_moe_text", "qwen4_exp_text"):
             with self.subTest(model_type=model_type):
-                gdn = self.make_gdn(4, model_type=model_type, processed=False)
+                gdn = self.make_gdn(
+                    self.tp_sizes[-1], model_type=model_type, processed=False
+                )
                 self.assertFalse(hasattr(gdn.in_proj_qkvz, "input_scale"))
                 self.assertIsNone(gdn._fused_in_proj_weight)
                 self.assertIsNone(gdn._fused_in_proj_scale)

@@ -881,7 +881,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         mamba_cache = self.state_pool.mamba_cache
         capture_tokens = get_exec().graph.cuda_graph_config.prefill.bs or []
         supported = (
-            is_cuda()
+            (is_cuda() or _is_hip)
             and not self.enable_mis
             # The track plan's h rows assume the delta-rule chunk size.
             and self.mamba_chunk_size == FLA_CHUNK_SIZE

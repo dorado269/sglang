@@ -175,6 +175,11 @@ _is_hip = is_hip()
 # The GDN target verify reads q/k/v/z/b/a as strided views of the in_proj outputs on
 # gfx1250, whose ReplaySSM verify kernels were validated on such views.
 _is_gfx1250 = _is_hip and is_gfx1250_supported()
+# Largest batch the packed GDN input projection takes. On MI355X it only pays off for
+# decode / verify sizes. Separate FP8 projections quantize the same input twice and run a
+# whole GEMM for the few b / a columns; on gfx1250 the packed one is ahead up to 1024 rows.
+_PACKED_IN_PROJ_MAX_ROWS = 64
+_PACKED_FP8_IN_PROJ_MAX_ROWS = 1024 if _is_gfx1250 else _PACKED_IN_PROJ_MAX_ROWS
 _QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text")
 # qwen4_exp shares these classes; on ROCm the FP8 allowlist also covers BF16 in_proj packing.
 _QWEN3_5_ROCM_PACKED_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
@@ -908,13 +913,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if _use_aiter and self._fused_in_proj_weight is not None:
             # Unquantized BF16 projections consume the bf16 side of the fused
             # AR+RMSNorm tuple; one aiter GEMM replaces the two separate
-            # projections. Measured on MI355X the packed GEMM only pays off for
-            # decode/verify-sized batches, so larger batches keep the separate
-            # projections below.
+            # projections. Larger batches keep the separate projections below.
             x = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+            max_rows = (
+                _PACKED_IN_PROJ_MAX_ROWS
+                if self._fused_in_proj_scale is None
+                else _PACKED_FP8_IN_PROJ_MAX_ROWS
+            )
             if (
                 x.dtype == torch.bfloat16
-                and 0 < x.shape[0] <= 64
+                and 0 < x.shape[0] <= max_rows
                 and not torch.compiler.is_compiling()
             ):
                 if self._fused_in_proj_scale is not None:
