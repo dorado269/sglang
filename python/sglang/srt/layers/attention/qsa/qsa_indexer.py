@@ -8,7 +8,6 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -44,9 +43,12 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.utils import is_npu
-from sglang.srt.utils.device import is_gfx95_supported
+from sglang.srt.utils.device import is_gfx95_supported, is_gfx1250_supported, is_hip
 
 _is_npu = is_npu()
+# The fused graph q prep + key compression and the draft extend's shared compressed-key
+# reads were validated on gfx1250.
+_is_gfx1250 = is_hip() and is_gfx1250_supported()
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
@@ -54,8 +56,7 @@ _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
 
 
 def _prep_compress_enabled() -> bool:
-    return envs.SGLANG_QWEN38_OPT_QSA_INDEXER.get()
-
+    return _is_gfx1250
 
 
 def _decode_rows_per_request(

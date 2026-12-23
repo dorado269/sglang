@@ -124,6 +124,7 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cpu,
     is_cuda,
+    is_gfx1250_supported,
     is_hip,
     is_npu,
     use_intel_amx_backend,
@@ -138,6 +139,7 @@ _is_cuda = is_cuda()
 _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_hip = is_hip()
+_is_gfx1250 = _is_hip and is_gfx1250_supported()
 _is_npu = is_npu()
 _use_aiter = use_aiter()
 
@@ -796,7 +798,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_output = _smallm_router_topk_output(self, hidden_states)
             if topk_output is not None:
                 return self.experts(hidden_states, topk_output)
-            if envs.SGLANG_ROCM_MOE_FUSED_ROUTER.get():
+            # The fused routing front is a gfx1250 Gluon kernel; routing_for_block
+            # returns None where it does not apply.
+            if _is_gfx1250:
                 from sglang.kernels.ops.moe.qwen38_router_topk import (
                     clear_presort,
                     routing_for_block,

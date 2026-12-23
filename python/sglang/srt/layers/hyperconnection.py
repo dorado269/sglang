@@ -306,16 +306,15 @@ class GatedResidual(nn.Module):
             and self.config.hc_per_branch_norm
             and envs.SGLANG_ROCM_HC_MIX_TWOPASS_FUSED.get()
         )
-        # Up to 384 rows on gfx1250: norm + mix (+ inject logits) in hc_mix_opt; with
-        # SGLANG_ROCM_HC_COMBINE_DEFER, each combine is deferred into the next mix.
+        # Up to 384 rows on gfx1250: norm + mix (+ inject logits) in hc_mix_opt, ahead of
+        # the two-pass mix; each combine is deferred into the next mix.
         self._hcx_ok = (
             use_mix
             and _is_hip
             and is_gfx1250_supported()
             and self.config.hc_per_branch_norm
-            and envs.SGLANG_ROCM_HC_MIX_GLUON.get()
         )
-        self._hcx_defer = self._hcx_ok and envs.SGLANG_ROCM_HC_COMBINE_DEFER.get()
+        self._hcx_defer = self._hcx_ok
 
         self._use_combine = use_combine
         self._gate_stream = None

@@ -199,11 +199,11 @@ def _mtp_fused_norm_linear_kernel(
 
 # Tile counters of the split-K path. Every launch leaves them at zero, so launches that
 # share them must not overlap: one set per (device, stream), as launches on one stream are
-# ordered. A zero fill inside a graph capture would run only at that graph's replays, so a
-# capture on a stream without counters takes the device's first set, which the warmup
-# forwards in front of a capture allocate; replays of graphs that share a set must not
-# overlap either. Not allocated at model init: the memory saver would release them with the
-# weights, and nothing would zero them again on resume.
+# ordered. The warmup forwards in front of a capture run on the capture stream and allocate
+# its set. A capture on a stream without one gets a set of its own, not kept: the zero fill
+# inside the capture runs at each of its replays, ahead of the kernel. Not allocated at
+# model init: the memory saver would release them with the weights, and nothing would zero
+# them again on resume.
 _MTP_FUSED_COUNTERS: dict = {}
 _MTP_FUSED_MAX_TILES = 4096
 
@@ -212,16 +212,9 @@ def _mtp_fused_counters(device: torch.device) -> torch.Tensor:
     key = (device, torch.cuda.current_stream(device).cuda_stream)
     counters = _MTP_FUSED_COUNTERS.get(key)
     if counters is None:
-        if torch.cuda.is_current_stream_capturing():
-            counters = _MTP_FUSED_COUNTERS.get(device)
-            if counters is not None:
-                return counters
-            # Captured without a warmup: a set of this graph's own, not kept, which each
-            # of its replays zeroes first.
-            return torch.zeros(_MTP_FUSED_MAX_TILES, dtype=torch.int32, device=device)
         counters = torch.zeros(_MTP_FUSED_MAX_TILES, dtype=torch.int32, device=device)
-        _MTP_FUSED_COUNTERS[key] = counters
-        _MTP_FUSED_COUNTERS.setdefault(device, counters)
+        if not torch.cuda.is_current_stream_capturing():
+            _MTP_FUSED_COUNTERS[key] = counters
     return counters
 
 

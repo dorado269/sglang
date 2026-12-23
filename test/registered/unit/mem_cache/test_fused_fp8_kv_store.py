@@ -103,6 +103,20 @@ def test_applies_only_to_plain_fp8_rows() -> None:
     )
 
 
+def test_loc_outside_the_cache_writes_nothing() -> None:
+    # The cache is a view into a larger buffer: rows before and after it must stay zero.
+    pad = 8
+    k, v = _kv(6, 3)
+    loc = torch.tensor([3, -1, SLOTS, 7, SLOTS + 5, -pad], device="cuda")
+    kb = torch.zeros(SLOTS + 2 * pad, HEADS, DIM, dtype=torch.uint8, device="cuda")
+    vb = torch.zeros_like(kb)
+    mp._fp8_store_kv(k, v, kb[pad:-pad].view(FP8), vb[pad:-pad].view(FP8), loc)
+    kr, vr = _reference(k[[0, 3]], v[[0, 3]], loc[[0, 3]])
+    assert torch.equal(kb[pad:-pad], kr) and torch.equal(vb[pad:-pad], vr)
+    for b in (kb, vb):
+        assert not b[:pad].any() and not b[-pad:].any()
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_every_value_equals_unfused(dtype: torch.dtype) -> None:
     # All 65536 bit patterns: in range, rounding ties, subnormals, beyond the FP8 range

@@ -39,6 +39,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
 )
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
+    qsa_token_rows,
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_fa3_page_table_triton,
     qwen_sparse_fp4_kv_gather_paged_triton,
@@ -1696,6 +1697,14 @@ class QwenSparseAttnBackend(AttentionBackend):
             and indices.shape[1] == self.qsa_profile.block_topk
         )
 
+    def _token_rows(self, indices, forward_batch):
+        # Block rows (qsa_block_rows, [rows, 1, block_topk]) are read as they are only by
+        # sparse_gqa_decode_splitk_triton; every other path gets the token rows.
+        if indices.dim() != 3:
+            return indices
+        metadata = self._resolve_metadata(forward_batch)
+        return qsa_token_rows(indices, metadata.sequence_lengths)
+
     def _expand_block_indices(self, indices, metadata):
         if not self._uses_block_indices(indices):
             return indices
@@ -1721,6 +1730,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is None:
             return None
+        indices = self._token_rows(indices, forward_batch)
         pool = self.token_to_kv_pool
         loc = forward_batch.out_cache_loc
         rows = indices.shape[0]
@@ -1815,7 +1825,13 @@ class QwenSparseAttnBackend(AttentionBackend):
             forward_batch, "attn_cp_metadata", None
         ) is not None and is_cp_active(forward_batch):
             return self._forward_extend_cp(
-                q, k, v, layer, forward_batch, topk_indices, save_kv_cache
+                q,
+                k,
+                v,
+                layer,
+                forward_batch,
+                self._token_rows(topk_indices, forward_batch),
+                save_kv_cache,
             )
         if save_kv_cache:
             fused_output = self._try_fused_kv_attention(
@@ -1856,6 +1872,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 q, layer, forward_batch, topk_indices
             )
             return self._pad_extend_output(output, num_output_rows)
+        topk_indices = self._token_rows(topk_indices, forward_batch)
         if _is_npu or not q.is_cuda:
             metadata = self._resolve_metadata(forward_batch)
             if layout is not None:
@@ -2602,6 +2619,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         metadata = self._resolve_metadata(forward_batch)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
         if _is_npu or not q.is_cuda:
+            topk_indices = self._token_rows(topk_indices, forward_batch)
             slots = self._logical_to_physical(topk_indices, metadata)
             if _is_npu:
                 attention = _npu_sparse_attention
@@ -2629,6 +2647,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
+            topk_indices = self._token_rows(topk_indices, forward_batch)
             row_requests = metadata.row_req_pool_indices
             if row_requests is None:
                 row_requests = forward_batch.req_pool_indices
@@ -2649,6 +2668,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             logger.info_once("QSA sparse decode runs on trtllm-gen paged decode")
+            topk_indices = self._token_rows(topk_indices, forward_batch)
             return self._forward_trtllm_sparse(
                 q,
                 k_buffer,
@@ -2668,6 +2688,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and flydsl_decode.can_use_flydsl_qsa_sparse_decode(q, k_buffer, v_buffer)
         ):
             logger.info_once("QSA sparse decode runs on FlyDSL fused decode")
+            topk_indices = self._token_rows(topk_indices, forward_batch)
             return self._forward_flydsl_fused_sparse(
                 flydsl_decode,
                 q,
@@ -2697,6 +2718,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             return output.reshape(q.shape[0], -1)
 
+        topk_indices = self._token_rows(topk_indices, forward_batch)
         fa3_decode = _resolve_fa3_sparse_decode()
         if (
             fa3_decode is not None

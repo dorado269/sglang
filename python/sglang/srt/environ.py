@@ -390,16 +390,6 @@ class Envs:
     # QSA indexer top-k on HIP: aiter's FlyDSL radix top-k (stable: smallest
     # index among tied scores) instead of the JIT fast_topk.
     SGLANG_QSA_HIP_RADIX_TOPK = EnvBool(True)
-    # Qwen3.8 QSA decode on MI455X: the split-K sparse decode launched with
-    # 32-key tiles and a 3-stage pipeline.
-    SGLANG_QWEN38_OPT_SPARSE_DECODE = EnvBool(False)
-    # Qwen3.8 QSA indexer: draft extend shares compressed-key reads like VERIFY;
-    # graph decode runs q prep + key compression, and the MTP selection lookup /
-    # capture, in one launch each.
-    SGLANG_QWEN38_OPT_QSA_INDEXER = EnvBool(False)
-    # Qwen3.8 QSA graph decode: the sparse decode and the MTP capture expand the
-    # top-k's blocks while loading, instead of a block-expansion launch.
-    SGLANG_QWEN38_OPT_SPARSE_BLOCKS = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
@@ -1231,15 +1221,6 @@ class Envs:
     SGLANG_AITER_INTREE_GEMM_TUNE = EnvBool(True)
     # TODO(aiter#6030): remove once ROCm/aiter#6030 is in the aiter pin
     SGLANG_AITER_INTREE_MHC_TILE_M16 = EnvBool(True)
-    # Qwen3.8-Flash-Next MoE on gfx1250, steps of <= 256 rows: the router GEMM, the
-    # softmax top-10 and the shared-expert slot in one Gluon kernel (qwen38_router_topk)
-    # instead of three launches. Same ids and BF16 logits as the unfused routing.
-    SGLANG_ROCM_MOE_FUSED_ROUTER = EnvBool(False)
-    # On top of that, the router claims every route's slot in its expert and hands the
-    # rows and counts to aiter, whose quant kernel derives the expert starts: aiter's
-    # route + psum launch is skipped. Needs an aiter with the tp_psum quant prefix,
-    # run with AITER_MOE_FUSED_ROUTE_PSUM_WIDE=1.
-    SGLANG_ROCM_MOE_ROUTER_SLOT_CLAIM = EnvBool(False)
     # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
     # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
     # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint
@@ -1257,13 +1238,6 @@ class Envs:
     # default: it saves two launches per site, but in the served model the decode
     # step got slower (TPOT 7.05 vs 6.80 ms at 100K C=1 on MI455).
     SGLANG_ROCM_HC_MIX_TWOPASS_FUSED = EnvBool(False)
-    # HC mix sites with <= 384 rows on gfx1250 (hc_per_branch_norm): the per-branch
-    # norm and the mix in the two Gluon kernels of hc_mix_opt, also at 65-384 rows
-    # instead of torch.compile. Takes precedence over the two-pass mix.
-    SGLANG_ROCM_HC_MIX_GLUON = EnvBool(False)
-    # On top of that, defer each combine into the next site's Gluon mix: 2-3 launches per
-    # site instead of 5.
-    SGLANG_ROCM_HC_COMBINE_DEFER = EnvBool(False)
     # HC mix sites with >= 2048 rows on HIP: a BLAS down projection and a Triton up
     # projection with the gate in its epilogue, instead of torch.compile.
     SGLANG_HIP_HC_MIX_PREFILL = EnvBool(True)

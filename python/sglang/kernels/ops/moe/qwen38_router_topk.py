@@ -1,4 +1,4 @@
-"""Qwen3.8-Flash-Next MoE routing front on gfx1250, one launch (SGLANG_ROCM_MOE_FUSED_ROUTER).
+"""Qwen3.8-Flash-Next MoE routing front on gfx1250, one launch.
 
 Replaces the router GEMM, ``topkGatingSoftmax`` and the shared-expert append:
 
@@ -11,8 +11,8 @@ Replaces the router GEMM, ``topkGatingSoftmax`` and the shared-expert append:
   each warp routes one row: softmax top-10 over the 512 logits with the lowest id winning
   ties, renormalized as ``exp(l - max) * (1 / sum)``, and slot 11 = shared expert 512
   with weight ``sigmoid(shared logit) * scale``.
-* With SGLANG_ROCM_MOE_ROUTER_SLOT_CLAIM (and an aiter with the tp_psum quant prefix, run
-  with AITER_MOE_FUSED_ROUTE_PSUM_WIDE=1):
+* With an aiter whose quant kernel has the tp_psum prefix and whose fused route path takes
+  the 513 experts:
   program 0 zeroes the per-expert counters before the barrier, every route claims its
   slot in its expert with an atomic on them and stores aiter's masked row
   ``slot + expert * M``; the rows and counts go to aiter (``register_qwen38_presort``),
@@ -483,13 +483,8 @@ def routing_for_block(block, hidden_states: torch.Tensor):
 @functools.lru_cache(maxsize=None)
 def _psumfold_align(m: int, inter_dim: int):
     """Row alignment of aiter's fused route path at m rows when the router can hand it
-    masked rows + counts (SGLANG_ROCM_MOE_ROUTER_SLOT_CLAIM on, an aiter with the quant
-    kernel's tp_psum prefix and AITER_MOE_FUSED_ROUTE_PSUM_WIDE on, m * 11 within the fused
-    route path's limit); else None."""
-    from sglang.srt.environ import envs
-
-    if not envs.SGLANG_ROCM_MOE_ROUTER_SLOT_CLAIM.get():
-        return None
+    masked rows + counts (an aiter whose quant kernel has the tp_psum prefix and whose
+    fused route path takes the 513 experts, m * 11 within that path's limit); else None."""
     try:
         import aiter.ops.flydsl.grouped_moe_gfx1250 as agm
         import aiter.ops.flydsl.moe_kernels as amk
@@ -498,7 +493,8 @@ def _psumfold_align(m: int, inter_dim: int):
         return None
     if not (
         hasattr(amk, "_routeks_tp_psum_args")
-        and agm._FUSED_ROUTE_PSUM_WIDE
+        and hasattr(agm, "_fused_route_psum_max_experts")
+        and agm._fused_route_psum_max_experts() >= N_ROUTED + 1
         and m * (TOPK + 1) <= agm._FUSED_ROUTE_PSUM_MAX_NUMEL
     ):
         return None

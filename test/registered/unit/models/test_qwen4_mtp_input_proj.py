@@ -92,15 +92,25 @@ def test_fused_input_proj_counters_per_stream_and_graph_replay() -> None:
         assert m._mtp_fused_counters(device).data_ptr() != first.data_ptr()
         assert torch.equal(mtp_fused_norm_linear(*args), eager)
     torch.cuda.current_stream().wait_stream(side)
-    # A capture on a stream without counters takes the device's first set.
+    # A capture on a stream without counters gets a set of its own, not kept.
+    kept = {c.data_ptr() for c in m._MTP_FUSED_COUNTERS.values()}
     graph, capture = torch.cuda.CUDAGraph(), torch.cuda.Stream()
     with torch.cuda.graph(graph, stream=capture):
-        assert m._mtp_fused_counters(device).data_ptr() == first.data_ptr()
+        assert m._mtp_fused_counters(device).data_ptr() not in kept
         out = mtp_fused_norm_linear(*args)
+    assert {c.data_ptr() for c in m._MTP_FUSED_COUNTERS.values()} == kept
+    # A warmup on the capture stream allocates the set the capture then takes.
+    warm_graph, warm_stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+    with torch.cuda.stream(warm_stream):
+        warm = m._mtp_fused_counters(device)
+    with torch.cuda.graph(warm_graph, stream=warm_stream):
+        assert m._mtp_fused_counters(device).data_ptr() == warm.data_ptr()
+        warm_out = mtp_fused_norm_linear(*args)
     for _ in range(3):
         graph.replay()
-        assert torch.equal(out, eager)
-    assert not first.any()
+        warm_graph.replay()
+        assert torch.equal(out, eager) and torch.equal(warm_out, eager)
+    assert not first.any() and not warm.any()
 
 
 def test_fused_input_proj_capture_without_warmup(monkeypatch) -> None:

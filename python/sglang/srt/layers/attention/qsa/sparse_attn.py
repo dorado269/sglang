@@ -708,15 +708,24 @@ _DECODE_SPLIT_TARGET_PROGRAMS = 512
 _RETUNED_DECODE_CONFIG = (32, 512, 4, 3)
 
 
+@functools.lru_cache(maxsize=1)
+def _is_gfx1250() -> bool:
+    # The Qwen3.8 QSA decode paths here (the split-K decode config below, block rows,
+    # the fused MTP lookup / capture) were tuned and validated on gfx1250.
+    from sglang.srt.utils.device import is_hip
+
+    return is_hip() and is_gfx1250_supported()
+
+
 def _sparse_decode_retuned() -> bool:
-    return envs.SGLANG_QWEN38_OPT_SPARSE_DECODE.get()
+    return _is_gfx1250()
 
 
 _BLOCK_RATIO = 4
 
 
 def qsa_block_rows_enabled() -> bool:
-    return envs.SGLANG_QWEN38_OPT_SPARSE_BLOCKS.get() and _block_rows_reach_splitk()
+    return _is_gfx1250() and _block_rows_reach_splitk()
 
 
 @functools.lru_cache(maxsize=1)
@@ -1448,7 +1457,7 @@ def qwen_sparse_fp4_kv_gather_paged_triton(
 
 
 def qsa_mtp_fused_enabled() -> bool:
-    return envs.SGLANG_QWEN38_OPT_QSA_INDEXER.get()
+    return _is_gfx1250()
 
 
 @triton.jit

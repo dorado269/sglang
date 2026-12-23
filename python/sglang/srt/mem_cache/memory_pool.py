@@ -6753,6 +6753,7 @@ def _fp8_store_kv_kernel(
     k_cache_stride,
     v_cache_stride,
     skip_loc,
+    num_rows,
     H: tl.constexpr,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -6768,7 +6769,13 @@ def _fp8_store_kv_kernel(
     col = offs % D
     key = tl.load(k_ptr + t * k_stride_t + head * k_stride_h + col, mask=mask)
     value = tl.load(v_ptr + t * v_stride_t + head * v_stride_h + col, mask=mask)
-    store = tl.where(loc != skip_loc, mask, False)
+    # A loc outside the cache writes nothing; store_cache's size_limit fails it with a
+    # device assert, as this one does in a debug build.
+    in_cache = (loc >= 0) & (loc < num_rows)
+    tl.device_assert(
+        in_cache | (loc == skip_loc), "fused FP8 KV store: loc outside the cache"
+    )
+    store = tl.where((loc != skip_loc) & in_cache, mask, False)
     tl.store(
         k_cache_ptr + loc * k_cache_stride + offs,
         _fp8_e4m3fn_like_torch(key.to(tl.float32)),
@@ -6843,6 +6850,7 @@ def _fp8_store_kv(
         k_cache.stride(0),
         v_cache.stride(0),
         skip_loc,
+        min(k_cache.shape[0], v_cache.shape[0]),
         H=num_heads,
         D=head_dim,
         BLOCK=next_power_of_2(num_heads * head_dim),
