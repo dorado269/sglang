@@ -186,5 +186,65 @@ def test_qsa_gfx950_grouped_verify_scoring_is_bitwise(
         )
 
 
+@pytest.mark.parametrize("norm_weight", [0.0, 999.0], ids=["in_range", "saturating"])
+def test_qsa_indexer_fp8_store_writes_ocp_e4m3_on_rocm(norm_weight):
+    """The compressed-K store writes OCP e4m3 on ROCm, where fp8_e4m3_t is a plain
+    byte: the bf16 store's values cast to e4m3 within one code step, saturated to
+    +-448 instead of NaN, and a NaN input row stays NaN."""
+    from sglang.kernels.ops.attention.qsa_indexer import qsa_index_k_compress_store
+    from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
+
+    if not (is_hip() and (is_gfx95_supported() or is_gfx1250_supported())):
+        pytest.skip("gfx950 / gfx1250 hardware e4m3 convert")
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    head_dim, ratio, slots, groups, cache_rows = 128, 4, 512, 64, 64
+    keys = torch.randn(slots, head_dim, device=device, dtype=torch.bfloat16)
+    keys[5] = float("nan")
+    group_locs = torch.randint(
+        6, slots, (groups, ratio), device=device, dtype=torch.int32
+    )
+    group_locs[3, 2] = 5  # only group 3 reads the NaN key
+    rope_positions = torch.randint(0, cache_rows, (slots, 3), device=device)
+    cos_sin_cache = torch.randn(cache_rows, head_dim, device=device)
+    axis_map = torch.zeros(head_dim // 2, device=device, dtype=torch.int32)
+    # The kernel applies 1 + w: 1000 pushes most values past e4m3's 448.
+    weight = torch.full((head_dim,), norm_weight, device=device, dtype=torch.bfloat16)
+    write_locs = torch.randperm(groups, device=device).to(torch.int32)
+
+    out = {}
+    for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+        out[dtype] = torch.zeros(groups, head_dim, device=device, dtype=dtype)
+        qsa_index_k_compress_store(
+            keys,
+            group_locs,
+            rope_positions,
+            cos_sin_cache,
+            axis_map,
+            weight,
+            write_locs,
+            out[dtype],
+            ratio,
+            head_dim,
+            1e-6,
+            True,
+        )
+    nan_row = int(write_locs[3])
+    got = out[torch.float8_e4m3fn]
+    assert torch.isnan(got[nan_row].float()).all()
+    rows = torch.arange(groups, device=device) != nan_row
+    expected = out[torch.bfloat16][rows].float().clamp(-448, 448)
+    got = got[rows]
+    code_diff = (
+        got.view(torch.uint8).int()
+        - expected.to(torch.float8_e4m3fn).view(torch.uint8).int()
+    ).abs()
+    abs_diff = (got.float() - expected).abs()
+    # One code step from rounding the bf16 value again, or 2^-8 near zero.
+    assert bool(((code_diff <= 1) | (abs_diff <= 2**-8)).all())
+    if norm_weight:
+        assert bool((got.float().abs() == 448).any())
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

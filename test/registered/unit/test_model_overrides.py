@@ -1732,6 +1732,69 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         self.assertIn("decode", conflicts[0])
         self.assertIn("prefill", conflicts[1])
 
+    def test_qwen4_fp8_indexer_platforms(self):
+        """--qsa-indexer-dtype fp8_e4m3 needs a GPU that both scores fp8 Q and K and
+        stores e4m3: CUDA SM90/SM100/SM120 and AMD gfx1250; other GPUs are refused."""
+        from sglang.srt.arg_groups.model_overrides.qwen4_exp import (
+            _qwen4_exp_overrides,
+        )
+
+        fields = dict(
+            disaggregation_mode="null",
+            disaggregation_transfer_backend="mooncake",
+            pp_size=1,
+            enable_unified_memory=False,
+            ple_offload_embedding=False,
+            enable_layernorm_sp=False,
+            moe_dense_tp_size=None,
+            attention_backend="triton",
+            qsa_indexer_dtype="fp8_e4m3",
+            kv_cache_dtype="auto",
+            attn_cp_size=1,
+            enable_nvidia_megakernel=False,
+            enable_hierarchical_cache=False,
+            enable_lmcache=False,
+            prefill_only_disable_kv_cache=False,
+            dcp_size=1,
+            speculative_algorithm=None,
+            speculative_draft_kv_cache_dtype=None,
+            speculative_draft_model_path=None,
+        )
+        hf_config = SimpleNamespace(
+            quantization_config=None,
+            text_config=SimpleNamespace(
+                source_model_type="qwen4_moe", num_experts=None
+            ),
+        )
+        no_gpu = dict(
+            is_cuda=False,
+            is_hip=False,
+            is_sm90=False,
+            is_sm100=False,
+            is_sm120=False,
+            is_blackwell=False,
+            is_gfx1250=False,
+        )
+        for accepted, facts in (
+            (True, dict(no_gpu, is_cuda=True, is_sm90=True)),
+            (True, dict(no_gpu, is_hip=True, is_gfx1250=True)),
+            (False, dict(no_gpu, is_hip=True)),
+            (False, dict(no_gpu, is_cuda=True)),
+        ):
+            with (
+                self.subTest(**facts),
+                override_platform(**facts),
+                patch(
+                    "sglang.srt.layers.attention.qsa.config.parse_qsa_profile",
+                    return_value=object(),
+                ),
+            ):
+                if accepted:
+                    _qwen4_exp_overrides(SimpleNamespace(**fields), hf_config)
+                else:
+                    with self.assertRaisesRegex(ValueError, "fp8_e4m3 requires"):
+                        _qwen4_exp_overrides(SimpleNamespace(**fields), hf_config)
+
     def test_qwen4_defaults_fp4_kv_cache_on_blackwell(self):
         from sglang.srt.arg_groups.model_overrides.qwen4_exp import (
             _qwen4_exp_overrides,
