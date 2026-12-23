@@ -702,6 +702,200 @@ def _sparse_gqa_decode_combine(
     tl.store(out + row * so_m + head * so_h + offs_d, result)
 
 
+@triton.jit
+def _resolve_decode_slots(
+    req_to_token,
+    row_req,
+    indices,
+    seq_lens,
+    slots,
+    topk,
+    sr_m,
+    si_m,
+    ss_m,
+    BLOCK: tl.constexpr,
+):
+    """slots[row, j] = pool slot of row ``row``'s j-th selected position, -1 when not attended."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    seq_len = tl.load(seq_lens + row)
+    req = tl.load(row_req + row).to(tl.int64)
+    position = tl.load(indices + row * si_m + cols, mask=cols < topk, other=-1)
+    valid = (position >= 0) & (position < seq_len)
+    slot = tl.load(req_to_token + req * sr_m + position, mask=valid, other=-1)
+    tl.store(slots + row * ss_m + cols, tl.where(valid, slot, -1), mask=cols < topk)
+
+
+@triton.jit
+def _sparse_gqa_decode_verify_t(
+    q,
+    k,
+    v,
+    slots,
+    out,
+    scale,
+    topk,
+    sq_m,
+    sq_h,
+    sk_n,
+    sk_h,
+    sv_n,
+    sv_h,
+    ss_m,
+    so_m,
+    so_h,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    MAIN_LEN: tl.constexpr,
+    TAIL_N: tl.constexpr,
+    TAIL_CNT: tl.constexpr,
+    LAZY_TAU: tl.constexpr,
+):
+    """One query row and one KV head per program: attend the row's pool slots
+    (``_resolve_decode_slots``, -1 where not attended) with an online softmax and
+    write the normalized output. Scores are computed transposed (S^T = K . Q^T) so
+    the warps split the keys of a tile instead of each warp recomputing the whole
+    16-head score tile."""
+    row = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1)
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    head_mask = offs_h < GROUP_SIZE
+    heads = group * GROUP_SIZE + offs_h
+    k_base = k + group * sk_h
+    v_base = v + group * sv_h
+    slot_row = slots + row * ss_m
+    q_values = tl.load(
+        q + row * sq_m + heads[:, None] * sq_h + offs_d[None, :],
+        mask=head_mask[:, None],
+        other=0.0,
+    )
+    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    q_t = tl.trans(q_values)
+    offs_n = tl.arange(0, BLOCK_N)
+    if TAIL_CNT <= 4:
+        # The few keys past the last full tile seed the running state (one key
+        # at a time, no matrix op), so the main loop needs no trailing tile.
+        max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+        accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+        tail_sum = tl.zeros([BLOCK_M], tl.float32)
+        for j in tl.static_range(TAIL_CNT):
+            s_j = tl.load(slot_row + MAIN_LEN + j)
+            ok_j = s_j >= 0
+            s_j = s_j.to(tl.int64)
+            k_j = tl.load(k_base + s_j * sk_n + offs_d, mask=ok_j, other=0.0)
+            v_j = tl.load(v_base + s_j * sv_n + offs_d, mask=ok_j, other=0.0)
+            sc_j = tl.sum(
+                q_values.to(tl.float32)
+                * k_j.to(q_values.dtype).to(tl.float32)[None, :],
+                1,
+            )
+            sc_j = tl.where(ok_j, sc_j, -float("inf"))
+            next_max = tl.maximum(max_value, sc_j)
+            safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
+            alpha = tl.math.exp2(max_value - safe_max)
+            p_j = tl.math.exp2(sc_j - safe_max)
+            tail_sum = tail_sum * alpha + p_j
+            accumulator = (
+                accumulator * alpha[:, None]
+                + p_j[:, None] * v_j.to(q_values.dtype).to(tl.float32)[None, :]
+            )
+            max_value = next_max
+        norm_t = tl.where(offs_n[:, None] == 0, tail_sum[None, :], 0.0)
+    else:
+        max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+        norm_t = tl.zeros([BLOCK_N, BLOCK_M], tl.float32)
+        accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    # Full tiles: every column is below topk, so only the slot sign masks.
+    for start in range(0, MAIN_LEN, BLOCK_N):
+        cols = start + offs_n
+        slot = tl.load(slot_row + cols)
+        valid = slot >= 0
+        slot = slot.to(tl.int64)
+        keys = tl.load(
+            k_base + slot[:, None] * sk_n + offs_d[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(q_values.dtype)
+        values = tl.load(
+            v_base + slot[:, None] * sv_n + offs_d[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(q_values.dtype)
+        scores_t = tl.where(valid[:, None], tl.dot(keys, q_t), -float("inf"))
+        tile_max = tl.max(scores_t, 0)
+        if LAZY_TAU > 0:
+            # Keep the reference while no head's tile max rises more than
+            # LAZY_TAU (log2) above it: P stays <= 2^LAZY_TAU. The test is the
+            # same in every warp, so the rescale branch is workgroup-uniform.
+            need = tl.max(tl.where(tile_max > max_value + LAZY_TAU, 1, 0), 0) > 0
+            if need:
+                next_max = tl.maximum(max_value, tile_max)
+                safe_next = tl.where(next_max == -float("inf"), 0.0, next_max)
+                alpha = tl.math.exp2(max_value - safe_next)
+                norm_t = norm_t * alpha[None, :]
+                accumulator = accumulator * alpha[:, None]
+                max_value = next_max
+            safe_max = tl.where(max_value == -float("inf"), 0.0, max_value)
+            probabilities_t = tl.math.exp2(scores_t - safe_max[None, :])
+            norm_t += probabilities_t
+            accumulator = tl.dot(
+                tl.trans(probabilities_t.to(values.dtype)), values, accumulator
+            )
+        else:
+            next_max = tl.maximum(max_value, tile_max)
+            safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
+            alpha = tl.math.exp2(max_value - safe_max)
+            probabilities_t = tl.math.exp2(scores_t - safe_max[None, :])
+            norm_t = norm_t * alpha[None, :] + probabilities_t
+            accumulator = tl.dot(
+                tl.trans(probabilities_t.to(values.dtype)),
+                values,
+                accumulator * alpha[:, None],
+            )
+            max_value = next_max
+    normalizer = tl.sum(norm_t, 0)
+    if TAIL_CNT > 4:
+        # Remainder of the selection in narrow tiles.
+        offs_r = tl.arange(0, TAIL_N)
+        for start in tl.range(MAIN_LEN, topk, TAIL_N, num_stages=1):
+            cols = start + offs_r
+            slot = tl.load(slot_row + cols, mask=cols < topk, other=-1)
+            valid = slot >= 0
+            slot = slot.to(tl.int64)
+            keys = tl.load(
+                k_base + slot[:, None] * sk_n + offs_d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            ).to(q_values.dtype)
+            values = tl.load(
+                v_base + slot[:, None] * sv_n + offs_d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            ).to(q_values.dtype)
+            scores_t = tl.where(valid[:, None], tl.dot(keys, q_t), -float("inf"))
+            next_max = tl.maximum(max_value, tl.max(scores_t, 0))
+            safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
+            alpha = tl.math.exp2(max_value - safe_max)
+            probabilities_t = tl.math.exp2(scores_t - safe_max[None, :])
+            normalizer = normalizer * alpha + tl.sum(probabilities_t, 0)
+            accumulator = tl.dot(
+                tl.trans(probabilities_t.to(values.dtype)),
+                values,
+                accumulator * alpha[:, None],
+            )
+            max_value = next_max
+    has_tokens = normalizer > 0
+    denom = tl.where(has_tokens, normalizer, 1.0)
+    tl.store(
+        out + row * so_m + heads[:, None] * so_h + offs_d[None, :],
+        (accumulator / denom[:, None]).to(out.dtype.element_ty),
+        mask=head_mask[:, None],
+    )
+
+
 # Programs one split-K decode launch aims for: enough to spread a few rows'
 # 2K-token selections over every CU without splitting below one key tile.
 _DECODE_SPLIT_TARGET_PROGRAMS = 512
@@ -790,7 +984,11 @@ def sparse_gqa_decode_splitk_triton(
     so a handful of rows still occupy the whole GPU.
 
     ``indices`` of shape [rows, 1, block_topk] are block rows
-    (``qsa_block_rows``): the split kernel expands them while it loads."""
+    (``qsa_block_rows``): the split kernel expands them while it loads.
+
+    On gfx1250, a call of at least 256 rows that needs no split resolves the
+    selection to pool slots and attends it with a transposed-score kernel instead
+    (block rows are expanded to token rows first)."""
     rows, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -805,7 +1003,8 @@ def sparse_gqa_decode_splitk_triton(
     assert indices.ndim == 2 and indices.stride(-1) == 1
     assert req_to_token.stride(-1) == 1
     assert q.stride(-1) == 1 and k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
-    if config is None and _sparse_decode_retuned():
+    retuned_launch = config is None and _sparse_decode_retuned()
+    if retuned_launch:
         config = _RETUNED_DECODE_CONFIG
     # (key tile, target programs, num_warps, num_stages)
     block_n, target_programs, num_warps, num_stages = config or (
@@ -820,6 +1019,59 @@ def sparse_gqa_decode_splitk_triton(
     num_splits = max(1, min(num_splits, num_tiles))
     tiles_per_split = triton.cdiv(num_tiles, num_splits)
     num_splits = triton.cdiv(num_tiles, tiles_per_split)
+    # On gfx1250 with the default launch parameters, a call of >= 256 rows that needs
+    # no split (under MTP: VERIFY and DRAFT_EXTEND; draft decode has fewer rows) takes
+    # the transposed-score kernel. Explicit configs and smaller calls keep the split
+    # launch below.
+    if retuned_launch and rows >= 256 and num_splits == 1:
+        if block_rows:
+            # The same token rows the split kernel expands while it loads.
+            indices = qsa_token_rows(indices.unsqueeze(1), seq_lens)
+        # Resolve every selected position to its pool slot once, then attend
+        # with the slot table and write bf16 directly (no combine launch).
+        slots = torch.empty((rows, topk), dtype=torch.int32, device=q.device)
+        _resolve_decode_slots[(rows, triton.cdiv(topk, 1024))](
+            req_to_token,
+            row_req_pool_indices,
+            indices,
+            seq_lens,
+            slots,
+            topk,
+            req_to_token.stride(0),
+            indices.stride(0),
+            slots.stride(0),
+            BLOCK=1024,
+            num_warps=4,
+        )
+        _sparse_gqa_decode_verify_t[(rows, num_kv_heads, 1)](
+            q,
+            k_cache,
+            v_cache,
+            slots,
+            out,
+            scale,
+            topk,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            slots.stride(0),
+            out.stride(0),
+            out.stride(1),
+            GROUP_SIZE=group_size,
+            BLOCK_M=max(16, triton.next_power_of_2(group_size)),
+            BLOCK_N=64,
+            HEAD_DIM=head_dim,
+            MAIN_LEN=(topk // 64) * 64,
+            TAIL_N=16,
+            TAIL_CNT=topk - (topk // 64) * 64,
+            LAZY_TAU=8.0,
+            num_warps=4,
+            num_stages=3,
+        )
+        return out
     part_out = torch.empty(
         (rows, num_q_heads, num_splits, head_dim),
         dtype=torch.float32,
