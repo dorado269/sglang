@@ -2264,6 +2264,11 @@ class Envs:
     # With SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT: log the host-only checkpoint copy,
     # park, reap and host-wait counters once a minute ("[mamba-host-only]" lines).
     SGLANG_LOG_MAMBA_HOST_ONLY_STATS = EnvBool(False)
+    # A match on a host Mamba state (host-only, or demoted from the device) moves it
+    # to the host LRU's MRU end, and re-inserting a held state refreshes its entry
+    # (the LRU part of upstream sgl-project/sglang#56511). Off keeps insertion order
+    # for host Mamba eviction.
+    SGLANG_OPT_MAMBA_HOST_LRU_REFRESH = EnvBool(False)
 
     # ===================================================================
     # CUDA graphs and execution buffers
