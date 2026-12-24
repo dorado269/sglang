@@ -214,9 +214,10 @@ def _router_topk_kernel(
         # stays FP32, as the fused append computes it.
         rounded = accumulator.to(gl.bfloat16).to(gl.float32)
         value = gl.where(offs_n[None, :] < N_ROUTED, rounded, accumulator)
-        mask = (offs_m[:, None] < M) & (offs_n[None, :] <= N_ROUTED)
+        # Unmasked: the logits buffer holds whole tiles (_new_logits), and a masked store
+        # costs a branch per instruction.
         ptrs = logit_ptr + offs_m[:, None] * LOGIT_STRIDE + offs_n[None, :]
-        gl.store(ptrs, value, mask=mask)
+        gl.store(ptrs, value)
 
     if DO_ROUTE:
         if DO_GEMM:
@@ -547,13 +548,19 @@ def _frontend_geometry(m: int, inter_dim: int):
     return geometry(m, dtypes.fp8, inter_dim)
 
 
+def _new_logits(m: int, block_m: int, device) -> torch.Tensor:
+    """[m, 528] FP32 at the head of a buffer of whole block_m-row tiles."""
+    rows = triton.cdiv(m, block_m) * block_m
+    return torch.empty((rows, N_ROUTED + 16), dtype=torch.float32, device=device)[:m]
+
+
 def qwen38_router_logits(x, gate_weight, shared_weight):
     """The router logits ``[M, 528]`` FP32 alone: the GEMM launch of
     ``qwen38_router_topk(fused=False)`` (routed logits BF16-rounded, the shared-gate
     logit in column 512)."""
     m = x.shape[0]
     cfg, grid = _gemm_config(m)
-    logits = torch.empty((m, N_ROUTED + 16), dtype=torch.float32, device=x.device)
+    logits = _new_logits(m, cfg["BLOCK_M"], x.device)
     # Without DO_ROUTE neither the barrier counter nor the routing outputs are touched;
     # placeholders of their dtypes.
     ctr = torch.empty(2, dtype=torch.int64, device=x.device)
@@ -637,7 +644,7 @@ def qwen38_router_topk(
     """
     m = x.shape[0]
     cfg, grid = _gemm_config(m)
-    logits = torch.empty((m, N_ROUTED + 16), dtype=torch.float32, device=x.device)
+    logits = _new_logits(m, cfg["BLOCK_M"], x.device)
     numel = m * (TOPK + 1)
     ids = torch.empty(_padded(numel), dtype=torch.int32, device=x.device)
     wts = torch.empty((m, TOPK + 1), dtype=torch.float32, device=x.device)

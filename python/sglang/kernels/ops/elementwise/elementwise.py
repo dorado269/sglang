@@ -12,6 +12,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
 _is_hip = is_hip()
+_is_gfx1250 = _is_hip and is_gfx1250_supported()
 # Inside per_token_fp8_gate_output, fused_sigmoid_mul attaches the per-token FP8 copy of
 # its output under this attribute; take_per_token_fp8 removes it.
 _PER_TOKEN_FP8_ATTR = "_sglang_per_token_fp8"
@@ -28,7 +29,8 @@ def _is_e4m3fn_rocm() -> bool:
 def per_token_fp8_gate_output():
     """Inside, fused_sigmoid_mul also writes the per-token FP8 copy of its BF16 output
     and attaches it (take_per_token_fp8), for a caller whose next GEMM takes a per-token
-    FP8 input: the gated attention output feeding an FP8 o_proj."""
+    FP8 input: the gated attention output feeding an FP8 o_proj. The caller must take an
+    attached copy: on gfx1250 the BF16 output itself is then not written."""
     token = _attach_per_token_fp8.set(True)
     try:
         yield
@@ -83,6 +85,42 @@ def _fused_sigmoid_mul_kernel(
             tl.store(output_ptr + attn_off, result, mask=mask)
     else:
         tl.store(output_ptr + attn_off, result, mask=mask)
+
+
+@triton.jit
+def _sigmoid_gate_quant_kernel(
+    attn_output_ptr,
+    gate_ptr,
+    q_ptr,
+    s_ptr,
+    gate_stride_row,
+    HIDDEN_DIM: tl.constexpr,
+    TILE_A: tl.constexpr,
+    TILE_B: tl.constexpr,
+):
+    # _fused_sigmoid_mul_kernel with QUANT and without STORE_OUT, for a gate with contiguous
+    # rows. A row is cut into two power-of-two tiles, so no lane works on masked columns.
+    row = tl.program_id(0).to(tl.int64)
+    cols_a = tl.arange(0, TILE_A)
+    cols_b = TILE_A + tl.arange(0, TILE_B)
+    attn = attn_output_ptr + row * HIDDEN_DIM
+    gate = gate_ptr + row * gate_stride_row
+    y_a = tl.load(attn + cols_a).to(tl.float32) * tl.sigmoid(
+        tl.load(gate + cols_a).to(tl.float32)
+    )
+    y_b = tl.load(attn + cols_b).to(tl.float32) * tl.sigmoid(
+        tl.load(gate + cols_b).to(tl.float32)
+    )
+    # Rounded through the gate's dtype, as the unquantized output would be.
+    y_a = y_a.to(gate_ptr.dtype.element_ty).to(tl.float32)
+    y_b = y_b.to(gate_ptr.dtype.element_ty).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(y_a)), tl.max(tl.abs(y_b)))
+    y_s = tl.maximum(amax, 1e-10) / 448.0
+    q = q_ptr + row * HIDDEN_DIM
+    fp8 = q_ptr.dtype.element_ty
+    tl.store(q + cols_a, tl.clamp(y_a * (1.0 / y_s), -448.0, 448.0).to(fp8))
+    tl.store(q + cols_b, tl.clamp(y_b * (1.0 / y_s), -448.0, 448.0).to(fp8))
+    tl.store(s_ptr + row, y_s)
 
 
 def fused_sigmoid_mul(
@@ -158,8 +196,30 @@ def fused_sigmoid_mul(
         block_h = triton.next_power_of_2(hidden_dim)
         q = torch.empty(out.shape, dtype=torch.float8_e4m3fn, device=out.device)
         s = torch.empty((num_tokens, 1), dtype=torch.float32, device=q.device)
-        kwargs = {"q_ptr": q, "s_ptr": s, "QUANT": True, "STORE_OUT": attach}
+        # On gfx1250 storing over the attention kernel's fresh output takes longer than the
+        # rest of the kernel, and nothing reads the result next to its FP8 copy.
+        store_out = attach and not _is_gfx1250
+        kwargs = {"q_ptr": q, "s_ptr": s, "QUANT": True, "STORE_OUT": store_out}
     grid = (num_tokens, triton.cdiv(hidden_dim, block_h))
+    if (quant or attach) and _is_gfx1250 and not round_sigmoid and hidden_dim >= 64:
+        # A row of two powers of two (6144 = 4096 + 2048) under a flat gate.
+        tile_a = triton.next_power_of_2(hidden_dim) // 2
+        tile_b = hidden_dim - tile_a
+        if gate_stride_head == head_dim and tile_b == triton.next_power_of_2(tile_b):
+            _sigmoid_gate_quant_kernel[(num_tokens,)](
+                attn_output,
+                gate,
+                q,
+                s,
+                gate_stride_row,
+                HIDDEN_DIM=hidden_dim,
+                TILE_A=tile_a,
+                TILE_B=tile_b,
+                num_warps=4,
+            )
+            if attach:
+                setattr(out, _PER_TOKEN_FP8_ATTR, (q, s))
+            return (q, s) if quant else out
     use_pdl = is_arch_support_pdl()
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     _fused_sigmoid_mul_kernel[grid](

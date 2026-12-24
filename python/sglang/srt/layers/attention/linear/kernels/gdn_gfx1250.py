@@ -12,13 +12,14 @@ accepts run a chain of four kernels, every other call the Triton extend.
    caller's buffer.
 Longer batches (_SPLIT_MIN_CHUNKS) run steps 2 and 4 as l2norm_fwd, chunk_delta_h_gfx1250
 and chunk_o_gfx1250 where three value heads share a key head, and step 3 as chunk_fwd_gfx1250
-and wy_fast_gfx1250.
+and wy_fast_gfx1250. A captured prefill graph (gdn_prefill_graph.py) holds the split steps
+at every length.
 
 The steps are bitwise equal to fused_gdn_gating + chunk_local_cumsum, l2norm_fwd,
 chunk_gated_delta_rule_fwd_intra, and chunk_gated_delta_rule_fwd_h + chunk_fwd_kernel_o.
 """
 
-from typing import Optional
+from typing import Optional, Sequence
 
 import torch
 import triton
@@ -27,7 +28,11 @@ import triton.language as tl
 from sglang.kernels.ops.attention.fla.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from sglang.kernels.ops.attention.fla.chunk_fwd import _MERGE_DOT_PRECISION as _PREC
 from sglang.kernels.ops.attention.fla.chunk_fwd import chunk_gated_delta_rule_fwd_intra
-from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
+from sglang.kernels.ops.attention.fla.index import (
+    chunk_tables_from_lens,
+    prepare_chunk_indices,
+    prepare_chunk_offsets,
+)
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.kernels.ops.attention.fla.op import safe_exp
 from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels, has_packed_slots
@@ -44,6 +49,10 @@ CHUNK_SIZE = 64
 # takes the host longer than its kernels take the GPU, so fewer launches win. Measured on
 # MI455X with 36 layers: even at 64 chunks, split faster at 96; the value lies between.
 _SPLIT_MIN_CHUNKS = 80
+# From this many chunks on a captured graph holds the state recurrence twice, once for a
+# batch of one sequence: with its own ring it is faster, which pays the
+# launch that finds nothing to do from here on.
+_SINGLE_SEQUENCE_MIN_CHUNKS = 64
 
 
 @triton.jit
@@ -495,6 +504,77 @@ def chunk_gdn_kkt_w_u(k, v, g, beta, cu_seqlens, chunk_indices):
     return w, u
 
 
+@triton.jit
+def zero_tail_rows_kernel(
+    x,
+    first_row,
+    num_rows,
+    width,
+    ROWS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    lo, column = tl.program_id(0) * ROWS, tl.program_id(1) * BLOCK
+    first = tl.load(first_row).to(tl.int32)
+    hi = tl.minimum(lo + ROWS, num_rows)
+    offsets = column + tl.arange(0, BLOCK)
+    for row in range(tl.maximum(lo, first), hi):
+        tl.store(x + row.to(tl.int64) * width + offsets, 0.0, mask=offsets < width)
+
+
+def zero_tail_rows(x: torch.Tensor, first_row: torch.Tensor) -> None:
+    """x[:, first_row:] = 0 for a contiguous [1, T, ...] x and a one-element device
+    first_row, so that a captured graph follows the batch it replays."""
+    num_rows, width = x.shape[1], x[0, 0].numel()
+    rows, block = 16, 1024
+    zero_tail_rows_kernel[(triton.cdiv(num_rows, rows), triton.cdiv(width, block))](
+        x, first_row, num_rows, width, ROWS=rows, BLOCK=block, num_warps=4
+    )
+
+
+def _captured_recurrence(
+    k,
+    w,
+    u,
+    g,
+    *,
+    initial_state,
+    initial_state_indices,
+    cu_seqlens,
+    cu_seqlens_by_count,
+    num_chunks,
+    chunk_offsets,
+    inplace_update,
+):
+    """h of chunk_gated_delta_rule_fwd_h with padded tables, the new values written over
+    u. ``cu_seqlens_by_count``: GDNPrefillGraphMetadata's (cu_single, cu_several)."""
+    kernel = gfx1250_kernels("chunk_delta_h_gfx1250")
+    H, V, K = u.shape[2], u.shape[3], k.shape[3]
+    h = k.new_empty(1, num_chunks, H, V, K)
+    launches = [(cu_seqlens, True)]
+    if cu_seqlens_by_count is not None and num_chunks >= _SINGLE_SEQUENCE_MIN_CHUNKS:
+        cu_single, cu_several = cu_seqlens_by_count
+        launches = [(cu_single, False), (cu_several, True)]
+    for cu, padded in launches:
+        kernel.launch(
+            k=k,
+            w=w,
+            u=u,
+            v_new=u,
+            g=g,
+            h=h,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            cu_seqlens=cu,
+            chunk_offsets=chunk_offsets,
+            track_state=None,
+            track_chunk_idx=None,
+            inplace_update=inplace_update,
+            chunk_size=CHUNK_SIZE,
+            padded_tables=padded,
+        )
+    return h
+
+
 def _state_then_output(
     q,
     k,
@@ -506,25 +586,45 @@ def _state_then_output(
     initial_state_indices,
     cu_seqlens,
     chunk_indices,
+    chunk_offsets,
     inplace_update,
     save_h,
     o,
+    captured,
+    cu_seqlens_by_count,
 ):
     """gdn_gfx1250_gluon.chunk_gdn_h_o in two launches. The recurrence is a serial chain,
     the output is not: apart, the chain has less to do a step, and the output runs on
     every CU with q k^T shared by the three heads of a key head."""
-    h, v_new = chunk_gated_delta_rule_fwd_h(
-        k=k,
-        w=w,
-        u=u,
-        g=g,
-        initial_state=initial_state,
-        initial_state_indices=initial_state_indices,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        inplace_update=inplace_update,
-        inplace_v_new=True,
-    )
+    if captured:
+        v_new = u
+        h = _captured_recurrence(
+            k,
+            w,
+            u,
+            g,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_by_count=cu_seqlens_by_count,
+            num_chunks=len(chunk_indices),
+            chunk_offsets=chunk_offsets,
+            inplace_update=inplace_update,
+        )
+    else:
+        h, v_new = chunk_gated_delta_rule_fwd_h(
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
+            inplace_update=inplace_update,
+            inplace_v_new=True,
+        )
     if o is None:
         o = torch.empty_like(v_new)
     gfx1250_kernels("chunk_o_gfx1250").launch(
@@ -557,13 +657,28 @@ def chunk_gated_delta_rule_gfx1250(
     inplace_update,
     save_h,
     o=None,
+    chunk_tables=None,
+    captured=False,
+    cu_seqlens_by_count=None,
 ):
     """(o, h or None) of chunk_gated_delta_rule(q, k, v, *fused_gdn_gating(A_log, a, b,
-    dt_bias), use_qk_l2norm_in_kernel=True) for the inputs Gfx1250GDNKernel checks."""
-    chunk_indices = prepare_chunk_indices(cu_seqlens, CHUNK_SIZE)
+    dt_bias), use_qk_l2norm_in_kernel=True) for the inputs Gfx1250GDNKernel checks.
+    ``chunk_tables``: build_prefill_metadata's; without them the lengths are read back.
+    ``captured``: for a graph replayed with other batches. The tables may hold empty
+    sequences and T unused rows, which come out zero; the host's launches cost nothing
+    then, so the steps are split at every length. ``cu_seqlens_by_count``: see
+    _captured_recurrence."""
+    if chunk_tables is None:
+        chunk_tables = (
+            prepare_chunk_indices(cu_seqlens, CHUNK_SIZE),
+            prepare_chunk_offsets(cu_seqlens, CHUNK_SIZE),
+        )
+    chunk_indices, chunk_offsets = chunk_tables
     g, beta = gdn_gate_cumsum(A_log, a, b, dt_bias, cu_seqlens, chunk_indices)
     output_kernel = gfx1250_kernels("chunk_o_gfx1250")
-    split = output_kernel is not None and len(chunk_indices) >= _SPLIT_MIN_CHUNKS
+    split = output_kernel is not None and (
+        captured or len(chunk_indices) >= _SPLIT_MIN_CHUNKS
+    )
     split_output = split and v.shape[2] == output_kernel.HEADS_PER_KEY * k.shape[2]
     if split_output:
         q, k = l2norm_fwd(q), l2norm_fwd(k)
@@ -581,6 +696,10 @@ def chunk_gated_delta_rule_gfx1250(
             chunk_size=CHUNK_SIZE,
             chunk_indices=chunk_indices,
         )
+    if captured:
+        if o is None:
+            o = torch.empty(v.shape, dtype=v.dtype, device=v.device)
+        zero_tail_rows(o, cu_seqlens[-1:])
     if split_output:
         return _state_then_output(
             q,
@@ -592,9 +711,12 @@ def chunk_gated_delta_rule_gfx1250(
             initial_state_indices=initial_state_indices,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
             inplace_update=inplace_update,
             save_h=save_h,
             o=o,
+            captured=captured,
+            cu_seqlens_by_count=cu_seqlens_by_count,
         )
     return gdn_gfx1250_gluon.chunk_gdn_h_o(
         q,
@@ -609,7 +731,7 @@ def chunk_gated_delta_rule_gfx1250(
         cu_seqlens,
         chunk_indices,
         inplace_update,
-        save_h,
+        chunk_offsets if save_h else None,
         o,
     )
 
@@ -629,6 +751,27 @@ class Gfx1250GDNKernel(TritonGDNKernel):
     other call takes the Triton extend with fused_gdn_gating's g / beta."""
 
     defers_prefill_gates = True
+    prefers_prefill_graph = True
+
+    def build_prefill_metadata(
+        self, seq_lens_cpu: Sequence[int], *, cu_seqlens: torch.Tensor
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """(chunk_indices, chunk_offsets) of the batch; None if the host's lengths leave
+        out padding sequences of cu_seqlens, whose lengths then come from the device."""
+        if len(seq_lens_cpu) != cu_seqlens.shape[0] - 1:
+            return None
+        return chunk_tables_from_lens(
+            seq_lens_cpu, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens
+        )
+
+    @staticmethod
+    def _captured_supported(k, v):
+        """Only the split steps skip the empty sequences and chunks of captured tables."""
+        output_kernel = gfx1250_kernels("chunk_o_gfx1250")
+        return (
+            output_kernel is not None
+            and v.shape[2] == output_kernel.HEADS_PER_KEY * k.shape[2]
+        )
 
     @staticmethod
     def _fused_supported(q, k, v, ssm_states, cache_indices, cu_seqlens, kwargs):
@@ -658,10 +801,9 @@ class Gfx1250GDNKernel(TritonGDNKernel):
             and ssm_states.shape[1:] == (H, 128, 128)
             and has_packed_slots(ssm_states)
             and cache_indices.shape == (len(cu_seqlens) - 1,)
-            # mapped outputs, captured tables and the fp32 track snapshot
+            # mapped outputs and the fp32 track snapshot
             and all(
-                kwargs.get(n) is None
-                for n in ("out", "output_indices", "chunk_indices", "track_state")
+                kwargs.get(n) is None for n in ("out", "output_indices", "track_state")
             )
             and not is_batch_invariant_mode_enabled()
         )
@@ -682,12 +824,17 @@ class Gfx1250GDNKernel(TritonGDNKernel):
         **kwargs,
     ) -> tuple:
         gates = tuple(kwargs.get(n) for n in _GATE_ARGS)
+        chunk_tables = kwargs.get("prefill_metadata")
+        captured = kwargs.get("chunk_indices") is not None
+        if captured:
+            chunk_tables = kwargs["chunk_indices"], kwargs["chunk_offsets"]
         if (
             g is None
             and use_qk_l2norm_in_kernel
             and self._fused_supported(
                 q, k, v, ssm_states, cache_indices, query_start_loc, kwargs
             )
+            and (not captured or self._captured_supported(k, v))
         ):
             o = kwargs.get("output")
             if not (
@@ -708,10 +855,17 @@ class Gfx1250GDNKernel(TritonGDNKernel):
                 inplace_update=inplace_update,
                 save_h=bool(kwargs.get("needs_track_state", False)),
                 o=o,
+                chunk_tables=chunk_tables,
+                captured=captured,
+                cu_seqlens_by_count=kwargs.get("cu_seqlens_by_count"),
             )
             return o, None, h
         if g is None:
             g, beta = fused_gdn_gating(*gates)
+        if chunk_tables is not None:
+            # Also right for the smaller output chunks of a batch below CHUNK_SIZE tokens:
+            # they hold the whole batch, so every sequence is one chunk of either size.
+            kwargs["chunk_indices"], kwargs["chunk_offsets"] = chunk_tables
         return super().extend(
             q,
             k,

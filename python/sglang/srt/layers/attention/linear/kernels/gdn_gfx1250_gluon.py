@@ -6,8 +6,6 @@ import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from sglang.kernels.ops.attention.fla.index import prepare_chunk_offsets
-
 CHUNK_SIZE = 64
 # h+o (value rows per program, warps, ring stages), measured at H 48, Hg 16, K = V = 128.
 _H_O_BV, _H_O_WARPS, _H_O_STAGES = 32, 2, 2
@@ -287,20 +285,18 @@ def chunk_gdn_h_o(
     cu_seqlens: torch.Tensor,
     chunk_indices: torch.Tensor,
     inplace_update: bool,
-    save_h: bool,
+    chunk_offsets: Optional[torch.Tensor],
     o: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """(o, per-chunk states h if save_h) of chunk_gated_delta_rule_fwd_h + chunk_fwd_o
-    for contiguous [1, T, Hg, 128] bf16 q / k, [1, T, H, 128] bf16 w / u, [1, T, H, 64]
-    bf16 A_qk, fp32 [1, T, H] g and a pool of contiguous [H, 128, 128] state slots;
+    """(o, per-chunk states h if chunk_offsets is given) of
+    chunk_gated_delta_rule_fwd_h + chunk_fwd_o for contiguous [1, T, Hg, 128] bf16 q / k,
+    [1, T, H, 128] bf16 w / u, [1, T, H, 64] bf16 A_qk, fp32 [1, T, H] g and a pool of contiguous [H, 128, 128] state slots;
     o (contiguous [1, T, H, 128]) is written in place when given."""
     _, T, Hg, K = k.shape
     H, V = u.shape[-2], u.shape[-1]
     N = len(cu_seqlens) - 1
-    h = None
-    if save_h:
-        chunk_offsets = prepare_chunk_offsets(cu_seqlens, CHUNK_SIZE)
-        h = k.new_empty(1, len(chunk_indices), H, V, K)
+    save_h = chunk_offsets is not None
+    h = k.new_empty(1, len(chunk_indices), H, V, K) if save_h else None
     if o is None:
         # Rows past cu_seqlens[-1] stay unwritten (chunk_fwd_o zero-fills them); the
         # backend passes only the batch's tokens, and checking would need a host sync.
@@ -318,7 +314,7 @@ def chunk_gdn_h_o(
         initial_state_indices,
         initial_state.stride(0),
         cu_seqlens,
-        cu_seqlens if h is None else chunk_offsets,
+        chunk_offsets if save_h else cu_seqlens,
         scale,
         H=H,
         HG=Hg,

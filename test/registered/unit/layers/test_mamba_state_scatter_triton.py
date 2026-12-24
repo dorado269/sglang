@@ -290,10 +290,16 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
     def test_state_scatter_raw_indices_match_cast_path(self):
         """As above for the dense scatter, with the rows a commit skips: a negative
-        step and a destination past the pool."""
+        step and a destination past the pool. The longer entry fills several of the
+        largest tiles and part of one."""
+        for dim in (1500, 2 * 16384 + 100):
+            with self.subTest(dim=dim):
+                self._check_raw_state_scatter(dim)
+
+    def _check_raw_state_scatter(self, dim):
         torch.manual_seed(12)
         device = torch.device("cuda")
-        layers, slots, dim, B, D = 2, 9, 1500, 6, 4
+        layers, slots, B, D = 2, 9, 6, 4
         step = torch.randint(0, D, (B,), device=device, dtype=torch.int64)
         step[1] = -1
         dst_idx = torch.randperm(slots, device=device)[:B]

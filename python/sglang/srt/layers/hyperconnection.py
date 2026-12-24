@@ -13,10 +13,10 @@ from sglang.kernels.ops.elementwise.hc_triton import (
     hc_mix_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
-from sglang.kernels.ops.gemm.hc_mix_opt import MAX_ROWS as _HCX_MAX_ROWS
 from sglang.kernels.ops.gemm.hc_mix_opt import hc_mix_opt, hc_mix_opt_supported
 from sglang.kernels.ops.gemm.hc_mix_opt_prefill import (
     hc_mix_opt_prefill,
+    hc_mix_opt_prefill_min_rows,
     hc_mix_opt_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix_twopass import (
@@ -312,7 +312,7 @@ class GatedResidual(nn.Module):
             and self.config.hc_per_branch_norm
             and envs.SGLANG_ROCM_HC_MIX_TWOPASS_FUSED.get()
         )
-        # On gfx1250: norm + mix (+ inject logits) in hc_mix_opt, above its row limit in
+        # On gfx1250: norm + mix (+ inject logits) in hc_mix_opt, for more rows in
         # hc_mix_opt_prefill, ahead of the two-pass mix; each combine is deferred into the
         # next mix.
         self._hcx_ok = (
@@ -510,9 +510,10 @@ class GatedResidual(nn.Module):
             ):
                 return None
             pending = (residual, block_output, logits)
-        if hyper_input.shape[0] <= _HCX_MAX_ROWS:
-            mix_fn = hc_mix_opt
-            supported = hc_mix_opt_supported(
+        if (
+            hyper_input.shape[0] >= hc_mix_opt_prefill_min_rows(*down.shape)
+            and envs.SGLANG_HIP_HC_MIX_PREFILL.get()
+            and hc_mix_opt_prefill_supported(
                 hyper_input,
                 down,
                 up,
@@ -520,24 +521,22 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
                 inject_weight=inject,
-                pending=pending is not None,
+                pending=pending,
             )
-        else:
+        ):
             mix_fn = hc_mix_opt_prefill
-            supported = (
-                envs.SGLANG_HIP_HC_MIX_PREFILL.get()
-                and hc_mix_opt_prefill_supported(
-                    hyper_input,
-                    down,
-                    up,
-                    norm_weight,
-                    self.hc_count,
-                    self.hidden_size,
-                    inject_weight=inject,
-                    pending=pending,
-                )
-            )
-        if not supported:
+        elif hc_mix_opt_supported(
+            hyper_input,
+            down,
+            up,
+            norm_weight,
+            self.hc_count,
+            self.hidden_size,
+            inject_weight=inject,
+            pending=pending is not None,
+        ):
+            mix_fn = hc_mix_opt
+        else:
             return None
         mixed_input, logits = mix_fn(
             hyper_input,

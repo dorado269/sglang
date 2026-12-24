@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
+from sglang.srt.utils import is_gfx1250_supported
 from sglang.srt.utils.device import get_device_core_count
 
 
@@ -332,6 +333,15 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     tl.store(dst_ptr + dst_offset + offsets, data, mask=mask)
 
 
+def _state_copy_tile(elem_per_entry: int) -> tuple[int, dict]:
+    """Elements a program copies, and its launch options."""
+    if not is_gfx1250_supported():
+        return 1024, {}
+    # Millions of elements an entry: small tiles are bound by the rate at which programs
+    # start, those of the skipped rows included.
+    return min(16384, triton.next_power_of_2(elem_per_entry)), {"num_warps": 2}
+
+
 def _is_raw_index(indices: torch.Tensor | None) -> bool:
     return indices is None or (
         indices.ndim == 1
@@ -448,8 +458,7 @@ def fused_mamba_state_scatter_with_mask(
     _require_entry_contiguous(dst, 2, "fused_mamba_state_scatter_with_mask")
     _require_entry_contiguous(src, 3, "fused_mamba_state_scatter_with_mask", "src")
 
-    # Block size for copying elements
-    BLOCK_SIZE = 1024
+    BLOCK_SIZE, launch_options = _state_copy_tile(elem_per_entry)
 
     # Grid over all requests - invalid ones will early-exit in the kernel
     grid = (total_requests, num_layers, triton.cdiv(elem_per_entry, BLOCK_SIZE))
@@ -471,6 +480,7 @@ def fused_mamba_state_scatter_with_mask(
         dst_req_size,
         BLOCK_SIZE=BLOCK_SIZE,
         SRC_IS_ROW=src_is_row,
+        **launch_options,
     )
 
 
@@ -1340,6 +1350,20 @@ def scatter_conv_windows_after_mtp_verify(
         return
     if mamba_track_indices is not None:
         assert mamba_steps_to_track is not None
+    # verified on gfx1250 only
+    if (
+        len(pairs) == 1
+        and is_gfx1250_supported()
+        and fused_conv_window_sets_scatter(
+            *pairs[0],
+            state_indices_tensor,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            src_indices_raw,
+        )
+    ):
+        return
     if src_indices_raw is None and _conv_multi_eligible(pairs):
         fused_conv_window_scatter_multi(
             pairs,

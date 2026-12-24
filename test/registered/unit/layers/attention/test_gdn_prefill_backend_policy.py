@@ -335,6 +335,7 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             forward_mode=SimpleNamespace(
                 is_target_verify=lambda: False, is_extend=lambda: False
             ),
+            logical_forward_mode=ForwardMode.DECODE,
             multi_item_delimiter_indices=None,
             mamba_track_mask=torch.tensor([True]),
             mamba_track_indices=torch.tensor([7]),

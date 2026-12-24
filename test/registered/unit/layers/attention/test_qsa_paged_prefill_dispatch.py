@@ -78,6 +78,7 @@ def _make_backend_and_batch(
             token_slot_table=token_slot_table,
             kv_shard_slot_table=kv_shard_slot_table if sharded else None,
             sequence_lengths=torch.tensor(seq_lens, dtype=torch.int32),
+            prefill_tables=None,
         )
     else:
         backend.forward_metadata = None
@@ -281,7 +282,7 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
                 case.batch._attn_output = buffer
                 kernel = Mock(side_effect=lambda q, *args, **kwargs: torch.ones_like(q))
                 if taken:
-                    kernel.side_effect = lambda *args, max_q, out: out.fill_(1)
+                    kernel.side_effect = lambda *args, out, **kwargs: out.fill_(1)
                 with patch.object(
                     qsa_backend_module, "sparse_gqa_paged_prefill_triton", kernel
                 ):
@@ -292,6 +293,26 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
                     self.assertIsNone(kernel.call_args.kwargs["out"])
                 self.assertEqual(result.shape, (rows + padded_rows, width))
                 self.assertTrue(bool((result[:rows] == 1).all()))
+
+    def test_page_size_only_where_pool_pages_hold_the_selected_blocks(self):
+        """With the page size the kernel reads a block of tokens as one piece of the
+        pool: not for another block size, nor from a KV shard's scratch."""
+        for ratio, sharded, page_size in (
+            (4, False, 64),
+            (2, False, None),
+            (4, True, None),
+        ):
+            with self.subTest(ratio=ratio, sharded=sharded):
+                case = _make_backend_and_batch(with_metadata=False, sharded=sharded)
+                case.backend.qsa_profile = SimpleNamespace(block_topk=512)
+                case.backend.compress_ratio = ratio
+                case.pool.page_size = 64
+                kernel = Mock(side_effect=lambda q, *args, **kwargs: torch.ones_like(q))
+                with patch.object(
+                    qsa_backend_module, "sparse_gqa_paged_prefill_triton", kernel
+                ):
+                    _forward_extend(case)
+                self.assertEqual(kernel.call_args.kwargs["page_size"], page_size)
 
     def test_save_kv_cache_false_keeps_packed_fallback(self):
         case = _make_backend_and_batch(with_metadata=True)

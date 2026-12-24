@@ -19,7 +19,7 @@ copies, the cold weights last); the reduce kernel is Triton.
   BF16-rounded); N block i stores K chunk i of it.
 * reduce (only above ``_CFG["UP_REDUCE_MAX_ROWS"]`` rows): sums the split partials once
   into ``t = SiLU(down / HC)`` (BF16), the per-branch rstd and the inject logits.
-* up: grid (HS / BLOCK_J, row block): the up projection with the sigmoid gate and the
+* up: grid (HS / column block, row block): the up projection with the sigmoid gate and the
   branch mean on the normed residual. For few rows it reduces the down partials itself
   (the launch boundary is the grid-wide sync) and its program 0 finishes the inject logits.
 
@@ -37,7 +37,8 @@ import triton
 import triton.language as tl
 
 # Up to here the split-K down kernel beats the old path (47 vs 60 us per stage at 350 rows);
-# from 512 rows on the old path's BLAS GEMMs win (52 vs 61 us).
+# from 512 rows on the old path's BLAS GEMMs win. ``hc_mix_opt_prefill``
+# takes over earlier for the operands it accepts.
 MAX_ROWS = 384
 
 
@@ -198,11 +199,12 @@ _CFG = dict(
     RED_BLOCK_M=8,
     RED_BLOCK_R=64,
     RED_WARPS=4,
-    BLOCK_J=16,
     # Row blocks of the up kernel: (from this many rows on, rows). Larger blocks are fewer
     # programs re-reading w_up; above 96 rows a grid of 32-row blocks (two programs per WGP)
     # no longer fits on the GPU at once.
     UP_BLOCK_M=((1, 16), (49, 32), (97, 64)),
+    # Column blocks likewise: with three row blocks, wider ones win.
+    UP_BLOCK_J=((1, 16), (33, 32), (49, 16), (65, 32), (97, 16)),
     UP_WARPS=4,
 )
 
@@ -234,10 +236,18 @@ def _shape_ok(hs: int, r: int, c: dict) -> bool:
         return False
     return (
         _down_tile(1, hs, c) is not None
-        and hs % c["BLOCK_J"] == 0
+        and all(hs % block_j == 0 for _, block_j in c["UP_BLOCK_J"])
         and r % c["RED_BLOCK_R"] == 0
         and r % c["RC"] == 0
     )
+
+
+def _up_tile(rows: int, hc: int, r: int, c: dict) -> tuple[int, int]:
+    """(row block, column block) of the up kernel."""
+    block_m = [block_m for lo, block_m in c["UP_BLOCK_M"] if lo <= rows][-1]
+    block_j = [block_j for lo, block_j in c["UP_BLOCK_J"] if lo <= rows][-1]
+    # Wide tiles of the weights fit the LDS up to rank 512 with four streams.
+    return block_m, block_j if hc * r <= 2048 else 16
 
 
 def _holds_combine(rows: int, hs: int, r: int, ni: int, c: dict) -> bool:
@@ -406,8 +416,8 @@ def hc_mix_opt(
             BLOCK_R=red_br,
             num_warps=c["RED_WARPS"],
         )
-    up_bm = [block_m for lo, block_m in c["UP_BLOCK_M"] if lo <= m][-1]
-    up_grid = (hs // c["BLOCK_J"], triton.cdiv(m, up_bm))
+    up_bm, up_bj = _up_tile(m, hc, r, c)
+    up_grid = (hs // up_bj, triton.cdiv(m, up_bm))
     launch_up(
         up_grid,
         part,
@@ -432,7 +442,7 @@ def hc_mix_opt(
         g_col=g_col,
         reduce=reduce_in_up,
         block_m=up_bm,
-        block_j=c["BLOCK_J"],
+        block_j=up_bj,
         rc=c["RC"],
         num_warps=c["UP_WARPS"],
     )

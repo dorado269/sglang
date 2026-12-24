@@ -29,6 +29,7 @@ from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import prepare_megakernel
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     dp_capacity_for,
@@ -63,10 +64,12 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
     get_parallel,
+    get_schedule,
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.spec_info import create_dummy_verify_input
 from sglang.srt.utils import empty_context, log_info_on_rank0
+from sglang.srt.utils.device import is_gfx1250_supported, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -277,6 +280,12 @@ class BaseRunner(ABC):
         if mr.device != "cuda":
             return
 
+        if is_hip() and is_gfx1250_supported():
+            from sglang.kernels.jit.utils.tlx_runtime import load_utlx_plugin
+
+            # Ahead of every launch below, whose builds serving is to find again.
+            load_utlx_plugin()
+
         # First, so that everything below tunes into the store serving reads.
         attach_flashinfer_managed_autotune_cache(mr)
 
@@ -299,9 +308,26 @@ class BaseRunner(ABC):
         if hybrid_gdn_config(mr.model_config) is not None:
             from sglang.srt.layers.attention.linear.gdn_backend import (
                 prewarm_gdn_prefill_kernels,
+                prewarm_gdn_verify_commit,
             )
 
             prewarm_gdn_prefill_kernels(attn_backend=mr.attn_backend, model=mr.model)
+            prewarm_gdn_verify_commit(
+                attn_backend=mr.attn_backend,
+                max_rows=get_schedule().max_running_requests,
+                max_spec_len=max_speculative_num_draft_tokens(),
+                has_track=get_exec().mamba.enable_mamba_extra_buffer,
+            )
+
+        if is_qwen_qsa(mr.model_config.hf_config):
+            from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+                prewarm_qsa_prefill_kernels,
+            )
+
+            with torch.inference_mode():
+                prewarm_qsa_prefill_kernels(
+                    attn_backend=mr.attn_backend, model=mr.model
+                )
 
         if should_run_flashinfer_tuning_pass(self.model_runner):
             buffers, batch_size = self._autotune_buffers()

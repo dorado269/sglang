@@ -10,6 +10,7 @@ tracked batch must not sync the host.
 """
 
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -28,20 +29,27 @@ from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv.router import KVLayerRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
+from sglang.srt.utils import is_gfx1250_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
+
+if is_gfx1250_supported():
+    from sglang.srt.layers.attention.linear.kernels import gdn_gfx1250
 
 register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
-HEADS, V_HEADS, HEAD_DIM, CONV = 2, 4, 128, 4
-DIM = (2 * HEADS + V_HEADS) * HEAD_DIM
+HEADS, HEAD_DIM, CONV = 2, 128, 4
 BUCKET, MAX_SEQS = 512, 16
 NUM_SLOTS = 48
 CHUNK = 64
 
 
-def _layer():
+def _dim(v_heads):
+    return (2 * HEADS + v_heads) * HEAD_DIM
+
+
+def _layer(v_heads):
     g = torch.Generator(device="cuda").manual_seed(7)
 
     def randn(*shape, dtype=torch.bfloat16, scale=0.2):
@@ -51,18 +59,18 @@ def _layer():
         layer_id=0,
         num_q_heads=HEADS,
         num_k_heads=HEADS,
-        num_v_heads=V_HEADS,
+        num_v_heads=v_heads,
         head_q_dim=HEAD_DIM,
         head_k_dim=HEAD_DIM,
         head_v_dim=HEAD_DIM,
         q_dim=HEADS * HEAD_DIM,
         k_dim=HEADS * HEAD_DIM,
-        v_dim=V_HEADS * HEAD_DIM,
-        conv_weights=randn(DIM, CONV),
+        v_dim=v_heads * HEAD_DIM,
+        conv_weights=randn(_dim(v_heads), CONV),
         bias=None,
         activation="silu",
-        A_log=randn(V_HEADS, dtype=torch.float32),
-        dt_bias=randn(V_HEADS, dtype=torch.float32),
+        A_log=randn(v_heads, dtype=torch.float32),
+        dt_bias=randn(v_heads, dtype=torch.float32),
     )
 
 
@@ -110,6 +118,7 @@ def _batch(extend_lens, prefix_lens, track=None):
         forward_mode=ForwardMode.EXTEND,
         logical_forward_mode=ForwardMode.EXTEND,
         batch_size=bs,
+        eager_mixed_as_extend=False,
         _original_batch_size=None,
         req_pool_indices=torch.arange(bs, device=dev),
         extend_seq_lens=torch.tensor(extend_lens, device=dev),
@@ -146,23 +155,24 @@ def _batch(extend_lens, prefix_lens, track=None):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestGDNPrefillGraph(CustomTestCase):
-    def _setup(self, ssm_dtype):
-        self.layer = _layer()
+    def _setup(self, ssm_dtype, v_heads=4):
+        self.layer = _layer(v_heads)
+        self.v_heads, self.dim = v_heads, _dim(v_heads)
         g = torch.Generator(device="cuda").manual_seed(11)
         self.conv_pool = (
-            torch.randn(NUM_SLOTS, DIM, CONV - 1, generator=g, device="cuda") * 0.3
+            torch.randn(NUM_SLOTS, self.dim, CONV - 1, generator=g, device="cuda") * 0.3
         ).to(torch.bfloat16)
         self.ssm_pool = (
             torch.randn(
-                NUM_SLOTS, V_HEADS, HEAD_DIM, HEAD_DIM, generator=g, device="cuda"
+                NUM_SLOTS, v_heads, HEAD_DIM, HEAD_DIM, generator=g, device="cuda"
             )
             * 0.05
         ).to(ssm_dtype)
         self.backend = _backend(self.conv_pool, self.ssm_pool)
         # Static inputs the captured graph reads.
-        self.mixed = torch.zeros(BUCKET, DIM, device="cuda", dtype=torch.bfloat16)
-        self.a = torch.zeros(BUCKET, V_HEADS, device="cuda", dtype=torch.bfloat16)
-        self.b = torch.zeros(BUCKET, V_HEADS, device="cuda", dtype=torch.bfloat16)
+        self.mixed = torch.zeros(BUCKET, self.dim, device="cuda", dtype=torch.bfloat16)
+        self.a = torch.zeros(BUCKET, v_heads, device="cuda", dtype=torch.bfloat16)
+        self.b = torch.zeros(BUCKET, v_heads, device="cuda", dtype=torch.bfloat16)
 
     def _fill(self, meta, batch):
         with patch(
@@ -226,9 +236,9 @@ class TestGDNPrefillGraph(CustomTestCase):
                 self.conv_pool[row + 1].zero_()
                 self.ssm_pool[row + 1].zero_()
         # Garbage past the batch must not leak into anything.
-        self.mixed.copy_(torch.randn(BUCKET, DIM, generator=g, device="cuda"))
-        self.a.copy_(torch.randn(BUCKET, V_HEADS, generator=g, device="cuda"))
-        self.b.copy_(torch.randn(BUCKET, V_HEADS, generator=g, device="cuda"))
+        self.mixed.copy_(torch.randn(BUCKET, self.dim, generator=g, device="cuda"))
+        self.a.copy_(torch.randn(BUCKET, self.v_heads, generator=g, device="cuda"))
+        self.b.copy_(torch.randn(BUCKET, self.v_heads, generator=g, device="cuda"))
 
         # Eager reference on cloned pools.
         ref_conv, ref_ssm = self.conv_pool.clone(), self.ssm_pool.clone()
@@ -267,11 +277,30 @@ class TestGDNPrefillGraph(CustomTestCase):
             ([200, 11], [0, 0], None),
             ([1], [900], None),
         ]
-        for ssm_dtype in (torch.float32, torch.bfloat16):
-            self._setup(ssm_dtype)
-            meta, graph, out = self._capture()
+        # Three value heads a key head: the gfx1250 kernels, and with their own launch for
+        # a batch of one sequence, which larger buckets capture.
+        for ssm_dtype, v_heads, single_sequence_launch in (
+            (torch.float32, 4, False),
+            (torch.bfloat16, 4, False),
+            (torch.bfloat16, 6, False),
+            (torch.bfloat16, 6, True),
+        ):
+            if single_sequence_launch and not is_gfx1250_supported():
+                continue
+            self._setup(ssm_dtype, v_heads)
+            with (
+                patch.object(gdn_gfx1250, "_SINGLE_SEQUENCE_MIN_CHUNKS", 1)
+                if single_sequence_launch
+                else nullcontext()
+            ):
+                meta, graph, out = self._capture()
             for i, (lens, prefixes, track) in enumerate(cases):
-                with self.subTest(ssm_dtype=ssm_dtype, case=i):
+                with self.subTest(
+                    ssm_dtype=ssm_dtype,
+                    v_heads=v_heads,
+                    single_sequence_launch=single_sequence_launch,
+                    case=i,
+                ):
                     self._check_replay(
                         meta,
                         graph,

@@ -191,3 +191,29 @@ def test_embed_gather_out_of_range_ids_give_zeros() -> None:
     out = _embed_rows(table, ids)
     assert torch.equal(out[0], table[3]) and torch.equal(out[4], table[5])
     assert not out[1:4].any()
+
+
+@pytest.mark.parametrize("t", [100, 168, 668, 2000])
+def test_unfused_projections_take_the_tuned_gemm(t: int) -> None:
+    """Above the fused kernel's rows, gfx1250 runs both projections on aiter's tuned BF16
+    GEMMs: as close to an FP64 product as hipBLASLt's."""
+    from unittest.mock import patch
+
+    from sglang.srt.models import qwen4_exp_mtp as m
+    from sglang.srt.utils.aiter import use_aiter
+    from sglang.srt.utils.aiter_tuned_tables import install_aiter_tuned_tables
+
+    if not (m._is_gfx1250 and use_aiter()):
+        pytest.skip("aiter's rows for this shape are gfx1250's")
+    from aiter.tuned_gemm import tgemm
+
+    install_aiter_tuned_tables()
+    layer = torch.nn.Linear(H, H, bias=False, device="cuda", dtype=torch.bfloat16)
+    layer.weight.data = _weights(0)[2]
+    x = torch.randn(t, HC, H, device="cuda").bfloat16()
+    with patch.object(tgemm, "mm", wraps=tgemm.mm) as gemm:
+        out = m._linear(layer, x)
+    assert gemm.call_count == 1 and out.shape == x.shape
+    ref = x.double() @ layer.weight.double().t()
+    error = lambda y: ((y.double() - ref).norm() / ref.norm()).item()
+    assert error(out) <= error(layer(x)) * 1.001

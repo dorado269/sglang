@@ -230,7 +230,7 @@ _PREFILL_TILES_MIN_PROGRAMS_PER_SM = 7 / 4
 # gfx1250: relative logits rows padded to a multiple of this many columns
 # (256-byte rows) for the vector stores of whole tiles, which are slower than
 # masked stores on rows aligned to 64 or 128 bytes.
-_PREFILL_ALIGNED_COLUMNS = 64
+_ALIGNED_COLUMNS = 64
 # Keys per decode program.
 _DECODE_BLOCK_N = 64
 
@@ -314,7 +314,7 @@ def _launch_prefill(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         RELATIVE=relative,
-        ALIGNED=tiles and logits.stride(0) % _PREFILL_ALIGNED_COLUMNS == 0,
+        ALIGNED=tiles and logits.stride(0) % _ALIGNED_COLUMNS == 0,
         num_warps=num_warps,
         **extra,
     )
@@ -365,9 +365,7 @@ def triton_qsa_mqa_prefill_relative(
         )
     columns = width
     if _is_gfx1250():
-        columns = (
-            triton.cdiv(width, _PREFILL_ALIGNED_COLUMNS) * _PREFILL_ALIGNED_COLUMNS
-        )
+        columns = triton.cdiv(width, _ALIGNED_COLUMNS) * _ALIGNED_COLUMNS
     logits = torch.empty((rows, columns), dtype=torch.float32, device=q.device)
     logits = logits[:, :width]
     scale = score_scale or math.sqrt(q.shape[-1])
@@ -393,24 +391,15 @@ def triton_qsa_mqa_decode(
 ) -> torch.Tensor:
     """fp32 [rows, max_model_len] paged decode logits, -inf past each row's
     context length. With ``min_scored_len`` > 0, rows whose context length is at
-    most that are not scored and the logits past each row's length are left
-    unset. ``rows_per_request`` > 1 lets that many consecutive rows (graph verify
+    most that are not scored and the logits past each row's length are
+    undefined, and on gfx1250 the rows can be padded (``logits.stride(0)`` >
+    ``max_model_len``). ``rows_per_request`` > 1 lets that many consecutive rows (graph verify
     rows: one request's page table, increasing lengths) share key reads."""
     _check_operands(q, k_cache)
     rows, query_heads, head_dim = q.shape
     page_size = k_cache.shape[1]
     if k_cache.stride(-1) != 1 or q.stride(-1) != 1:
         raise ValueError("Triton QSA decode needs a unit head_dim stride")
-    if min_scored_len > 0:
-        logits = torch.empty(
-            (rows, max_model_len), dtype=torch.float32, device=q.device
-        )
-    else:
-        logits = torch.full(
-            (rows, max_model_len), -float("inf"), dtype=torch.float32, device=q.device
-        )
-    if not rows or not max_model_len or not page_table.shape[1]:
-        return logits
     heads = (
         query_heads if num_query_heads is None else min(num_query_heads, query_heads)
     )
@@ -421,17 +410,49 @@ def triton_qsa_mqa_decode(
         and rows_per_request & (rows_per_request - 1) == 0
         else 1
     )
+    gluon = _gluon_scores() if _is_gfx1250() and min_scored_len > 0 else None
+    use_gluon = gluon is not None and gluon.can_launch_qsa_decode_scores(
+        q, k_cache, heads, group_rows
+    )
+    if min_scored_len > 0:
+        # Whole tiles are stored without a mask.
+        columns = max_model_len
+        if use_gluon:
+            columns = triton.cdiv(columns, _ALIGNED_COLUMNS) * _ALIGNED_COLUMNS
+        logits = torch.empty((rows, columns), dtype=torch.float32, device=q.device)
+        logits = logits[:, :max_model_len]
+    else:
+        logits = torch.full(
+            (rows, max_model_len), -float("inf"), dtype=torch.float32, device=q.device
+        )
+    if not rows or not max_model_len or not page_table.shape[1]:
+        return logits
     # The GEMM N dimension (rows x heads) must be at least 16 wide.
     padded_heads = max(triton.next_power_of_2(heads), 16 // group_rows)
     page_table = page_table.to(device=q.device, dtype=torch.int32)
     if page_table.stride(1) != 1:
         page_table = page_table.contiguous()
+    context_lens = context_lens.to(device=q.device, dtype=torch.int32).contiguous()
+    score_scale = float(score_scale or math.sqrt(head_dim))
+    if use_gluon:
+        gluon.launch_qsa_decode_scores(
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            logits,
+            score_scale,
+            min_scored_len=int(min_scored_len),
+            heads=heads,
+            group_rows=group_rows,
+        )
+        return logits
     grid = (rows // group_rows, triton.cdiv(max_model_len, _DECODE_BLOCK_N))
     _qsa_mqa_decode_kernel[grid](
         q,
         k_cache,
         page_table,
-        context_lens.to(device=q.device, dtype=torch.int32).contiguous(),
+        context_lens,
         logits,
         rows,
         q.stride(0),
@@ -440,7 +461,7 @@ def triton_qsa_mqa_decode(
         k_cache.stride(1),
         page_table.stride(0),
         logits.stride(0),
-        float(score_scale or math.sqrt(head_dim)),
+        score_scale,
         int(min_scored_len),
         HEADS=heads,
         PADDED_HEADS=padded_heads,

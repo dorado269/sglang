@@ -155,8 +155,14 @@ def sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen_k, indices, cu_seqlens, 
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q, fresh=True)
     out = torch.empty_like(q)
+    if _use_sparse_prefill_tdm(q, k, v, out, indices, fresh=True):
+        # One build whatever the dtype of the caller's bounds.
+        cu_seqlens = cu_seqlens.to(torch.int32)
+        return _sparse_prefill_tdm_module().sparse_prefill_tdm(
+            q, k, v, out, indices, cu_seqlens, None, scale, max_q=max_seqlen_k
+        )
+    block_n, warps, stages = _get_best_config(total_q, fresh=True)
     _sparse_gqa_prefill[(max_seqlen_k, (cu_seqlens.shape[0] - 1) * num_kv_heads)](
         q,
         k,
@@ -915,7 +921,7 @@ def _sparse_decode_retuned() -> bool:
     return _is_gfx1250()
 
 
-_BLOCK_RATIO = 4
+QSA_BLOCK_RATIO = 4
 
 
 def qsa_block_rows_enabled() -> bool:
@@ -958,9 +964,84 @@ def qsa_token_rows(indices: torch.Tensor, seq_lens: torch.Tensor) -> torch.Tenso
         blocks,
         (seq_lens - 1).clamp_min(0),
         seq_lens,
-        _BLOCK_RATIO,
-        blocks.shape[1] * _BLOCK_RATIO,
+        QSA_BLOCK_RATIO,
+        blocks.shape[1] * QSA_BLOCK_RATIO,
     )
+
+
+@functools.lru_cache(maxsize=None)
+def _sparse_blocks_tdm_module():
+    try:
+        from sglang.srt.layers.attention.qsa import sparse_blocks_tdm
+    except ImportError:  # Triton without Gluon's gfx1250 (cdna5) ops
+        return None
+    return sparse_blocks_tdm
+
+
+def _pages_hold_blocks(page_size: Optional[int]) -> bool:
+    # The kernel reads a block as one piece of the pool.
+    return page_size is not None and page_size % QSA_BLOCK_RATIO == 0
+
+
+def _use_sparse_decode_blocks_tdm(
+    q, k_cache, v_cache, req_to_token, blocks, page_size
+) -> bool:
+    if not _is_gfx1250() or is_batch_invariant_mode_enabled():
+        return False
+    if not _pages_hold_blocks(page_size):
+        return False
+    tdm = _sparse_blocks_tdm_module()
+    return (
+        tdm is not None
+        and q.shape[0] * k_cache.element_size() >= tdm.MIN_DECODE_ROW_BYTES
+        and tdm.sparse_blocks_tdm_supported(q, k_cache, v_cache, req_to_token, blocks)
+    )
+
+
+def _split_outputs(q: torch.Tensor, num_splits: int):
+    rows, num_q_heads, head_dim = q.shape
+    part_out = torch.empty(
+        (rows, num_q_heads, num_splits, head_dim),
+        dtype=torch.float32,
+        device=q.device,
+    )
+    part_lse = torch.empty(
+        (rows, num_q_heads, num_splits), dtype=torch.float32, device=q.device
+    )
+    return part_out, part_lse
+
+
+def _combine_splits(part_out, part_lse, out):
+    rows, num_q_heads, num_splits, head_dim = part_out.shape
+    _sparse_gqa_decode_combine[(rows, num_q_heads)](
+        part_out,
+        part_lse,
+        out,
+        part_out.stride(0),
+        part_out.stride(1),
+        part_out.stride(2),
+        part_lse.stride(0),
+        part_lse.stride(1),
+        out.stride(0),
+        out.stride(1),
+        NUM_SPLITS=num_splits,
+        BLOCK_S=triton.next_power_of_2(num_splits),
+        HEAD_DIM=head_dim,
+        num_warps=4,
+    )
+    return out
+
+
+def _launch_blocks_tdm(launch, args, out, **kwargs):
+    """``launch`` over as many splits of a row's blocks as the GPU holds at once."""
+    q, k_cache = args[:2]
+    num_splits = _sparse_blocks_tdm_module().sparse_block_splits(q.shape[0], k_cache)
+    if num_splits == 1:
+        launch(*args, **kwargs, out=out, lse=None)
+        return out
+    part_out, part_lse = _split_outputs(q, num_splits)
+    launch(*args, **kwargs, out=part_out, lse=part_lse)
+    return _combine_splits(part_out, part_lse, out)
 
 
 def sparse_gqa_decode_splitk_triton(
@@ -974,6 +1055,7 @@ def sparse_gqa_decode_splitk_triton(
     scale,
     num_splits: Optional[int] = None,
     config: Optional[tuple] = None,
+    page_size: Optional[int] = None,
 ):
     """Sparse GQA decode / verify over KV-pool slots, split over the selection.
 
@@ -986,9 +1068,13 @@ def sparse_gqa_decode_splitk_triton(
     ``indices`` of shape [rows, 1, block_topk] are block rows
     (``qsa_block_rows``): the split kernel expands them while it loads.
 
-    On gfx1250, a call of at least 256 rows that needs no split resolves the
-    selection to pool slots and attends it with a transposed-score kernel instead
-    (block rows are expanded to token rows first)."""
+    ``page_size``, in tokens, says that ``req_to_token`` maps every page of a request
+    to a page of the pool; None where the caller does not know.
+
+    On gfx1250, block rows of all but the smallest calls take the kernel of
+    ``sparse_blocks_tdm`` where a page holds whole blocks. Other calls of at least 256
+    rows that need no split resolve the selection to pool slots and attend it with a
+    transposed-score kernel."""
     rows, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -996,13 +1082,37 @@ def sparse_gqa_decode_splitk_triton(
     if block_rows:
         indices = indices.view(indices.shape[0], indices.shape[2])
     block_topk = indices.shape[-1]
-    topk = block_topk * _BLOCK_RATIO + _BLOCK_RATIO - 1 if block_rows else block_topk
+    topk = (
+        block_topk * QSA_BLOCK_RATIO + QSA_BLOCK_RATIO - 1 if block_rows else block_topk
+    )
     out = torch.empty_like(q)
     if rows == 0:
         return out
     assert indices.ndim == 2 and indices.stride(-1) == 1
     assert req_to_token.stride(-1) == 1
     assert q.stride(-1) == 1 and k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
+    if (
+        block_rows
+        and config is None
+        and num_splits is None
+        and _use_sparse_decode_blocks_tdm(
+            q, k_cache, v_cache, req_to_token, indices, page_size
+        )
+    ):
+        return _launch_blocks_tdm(
+            _sparse_blocks_tdm_module().launch_sparse_decode_blocks_tdm,
+            (
+                q,
+                k_cache,
+                v_cache,
+                req_to_token,
+                row_req_pool_indices,
+                indices,
+                seq_lens,
+                scale,
+            ),
+            out,
+        )
     retuned_launch = config is None and _sparse_decode_retuned()
     if retuned_launch:
         config = _RETUNED_DECODE_CONFIG
@@ -1072,14 +1182,7 @@ def sparse_gqa_decode_splitk_triton(
             num_stages=3,
         )
         return out
-    part_out = torch.empty(
-        (rows, num_q_heads, num_splits, head_dim),
-        dtype=torch.float32,
-        device=q.device,
-    )
-    part_lse = torch.empty(
-        (rows, num_q_heads, num_splits), dtype=torch.float32, device=q.device
-    )
+    part_out, part_lse = _split_outputs(q, num_splits)
     _sparse_gqa_decode_split[(rows, num_kv_heads, num_splits)](
         q,
         k_cache,
@@ -1112,27 +1215,11 @@ def sparse_gqa_decode_splitk_triton(
         SPLIT_LEN=tiles_per_split * block_n,
         BLOCK_ROWS=block_rows,
         BLOCK_TOPK=block_topk,
-        RATIO=_BLOCK_RATIO,
+        RATIO=QSA_BLOCK_RATIO,
         num_warps=num_warps,
         num_stages=num_stages,
     )
-    _sparse_gqa_decode_combine[(rows, num_q_heads)](
-        part_out,
-        part_lse,
-        out,
-        part_out.stride(0),
-        part_out.stride(1),
-        part_out.stride(2),
-        part_lse.stride(0),
-        part_lse.stride(1),
-        out.stride(0),
-        out.stride(1),
-        NUM_SPLITS=num_splits,
-        BLOCK_S=triton.next_power_of_2(num_splits),
-        HEAD_DIM=head_dim,
-        num_warps=4,
-    )
-    return out
+    return _combine_splits(part_out, part_lse, out)
 
 
 @triton.jit
@@ -1178,23 +1265,54 @@ def _sparse_prefill_tdm_module():
 # From this many rows the TDM kernel is at least as fast as the table's tile, BLOCK_N 32
 # above 128 rows, whose result it reproduces bit for bit.
 _TDM_MIN_ROWS = 256
+# The same for the BF16 K/V of fresh prompts, whose first rows see few tokens.
+_TDM_MIN_FRESH_ROWS = 512
 
 
-def _use_sparse_prefill_tdm(q, k_cache, v_cache, out, slots) -> bool:
+def _use_sparse_prefill_tdm(q, k_cache, v_cache, out, slots, *, fresh=False) -> bool:
     if (
         not _is_gfx1250()
-        or q.shape[0] < _TDM_MIN_ROWS
+        or q.shape[0] < (_TDM_MIN_FRESH_ROWS if fresh else _TDM_MIN_ROWS)
         or is_batch_invariant_mode_enabled()
     ):
         return False
     tdm = _sparse_prefill_tdm_module()
     return tdm is not None and tdm.sparse_prefill_tdm_supported(
-        q, k_cache, v_cache, out, slots
+        q, k_cache, v_cache, out, slots, fresh=fresh
+    )
+
+
+def _use_sparse_prefill_blocks_tdm(
+    q, k_cache, v_cache, out, slot_table, indices, page_size
+) -> bool:
+    if (
+        not _is_gfx1250()
+        or not _pages_hold_blocks(page_size)
+        or out.dtype != q.dtype
+        or out.stride(-1) != 1
+        or is_batch_invariant_mode_enabled()
+        or indices.shape[1] != 512 * QSA_BLOCK_RATIO + QSA_BLOCK_RATIO - 1
+    ):
+        return False
+    tdm = _sparse_blocks_tdm_module()
+    return tdm is not None and tdm.sparse_blocks_tdm_supported(
+        q, k_cache, v_cache, slot_table, indices[:, :512]
     )
 
 
 def sparse_gqa_paged_prefill_triton(
-    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q, out=None
+    q,
+    k_cache,
+    v_cache,
+    slot_table,
+    indices,
+    cu_q,
+    kv_lens,
+    scale,
+    *,
+    max_q,
+    out=None,
+    page_size: Optional[int] = None,
 ):
     """Chunk-prefill sparse attention that reads K/V in place from the KV pool.
 
@@ -1208,6 +1326,9 @@ def sparse_gqa_paged_prefill_triton(
     The selected tokens, the current chunk's included, must already be in the
     pool. ``out``, shaped and typed like ``q``, receives the result; it must not
     overlap an input, nor an output gate the caller applies to it afterwards.
+    ``page_size``, in tokens: every row of ``indices`` is what
+    ``expand_qsa_block_indices`` writes for the row's position, and ``slot_table`` maps
+    every page of a request to a page of the pool.
 
     The slots are resolved in a pass of their own: looking them up inside the
     attention loop puts a second dependent load in front of every K/V load and
@@ -1224,6 +1345,17 @@ def sparse_gqa_paged_prefill_triton(
     topk = indices.shape[-1]
     assert indices.ndim == 2 and indices.stride(-1) == 1
     assert slot_table.stride(-1) == 1
+    if _use_sparse_prefill_blocks_tdm(
+        q, k_cache, v_cache, out, slot_table, indices, page_size
+    ):
+        # One build for each number of splits whatever the dtype of the caller's bounds.
+        cu_q, kv_lens = cu_q.to(torch.int32), kv_lens.to(torch.int32)
+        return _launch_blocks_tdm(
+            _sparse_blocks_tdm_module().launch_sparse_prefill_blocks_tdm,
+            (q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale),
+            out,
+            max_q=max_q,
+        )
     # For the TDM kernel's batches: rows of slots padded to its tiles, looked up in
     # tiles shorter than a row.
     width, block = topk, triton.next_power_of_2(topk)
@@ -1286,6 +1418,58 @@ def sparse_gqa_paged_prefill_triton(
         num_stages=stages,
     )
     return out
+
+
+def prewarm_sparse_prefill(k_cache, v_cache, *, num_q_heads, scale, page_size) -> int:
+    """Launch once every build of the gfx1250 prefill attention that a batch can ask
+    for: selected blocks of a cached context in each number of splits, and fresh prompts
+    in each tile. Graph capture runs fresh prompts only, so the builds for a cached
+    context would come while serving. Decode needs no prewarm: block rows exist only in
+    graphs, whose capture builds them. Reads the pool, writes nothing to it. Returns the
+    number of launches."""
+    if not _is_gfx1250() or is_batch_invariant_mode_enabled():
+        return 0
+    device = k_cache.device
+    num_kv_heads, head_dim = k_cache.shape[1:]
+
+    def batch(rows):
+        q = torch.zeros(
+            (rows, num_q_heads, head_dim), dtype=torch.bfloat16, device=device
+        )
+        indices = torch.zeros((rows, 2051), dtype=torch.int32, device=device)
+        return q, indices, torch.tensor([0, rows], dtype=torch.int32, device=device)
+
+    launches = 0
+    tdm = _sparse_blocks_tdm_module()
+    for rows in tdm.rows_for_every_block_split(k_cache) if tdm is not None else ():
+        q, indices, cu_q = batch(rows)
+        table = torch.zeros((1, rows), dtype=torch.int32, device=device)
+        if not _use_sparse_prefill_blocks_tdm(
+            q, k_cache, v_cache, q, table, indices, page_size
+        ):
+            break
+        # A tensor of its own: Triton builds for the alignment of a pointer, too.
+        kv_lens = torch.tensor([rows], dtype=torch.int32, device=device)
+        sparse_gqa_paged_prefill_triton(
+            q,
+            k_cache,
+            v_cache,
+            table,
+            indices,
+            cu_q,
+            kv_lens,
+            scale,
+            max_q=rows,
+            page_size=page_size,
+        )
+        launches += 1
+    tiles = [rows for rows, _ in _config_table(True) if rows < _TDM_MIN_FRESH_ROWS]
+    for rows in (*tiles, _TDM_MIN_FRESH_ROWS - 1, _TDM_MIN_FRESH_ROWS):
+        q, indices, cu_q = batch(rows)
+        k = torch.zeros((rows, num_kv_heads, head_dim), dtype=q.dtype, device=device)
+        sparse_gqa_fwd_interface_triton(q, k, k, rows, indices, cu_q, scale)
+        launches += 1
+    return launches
 
 
 @triton.jit
@@ -1920,7 +2104,9 @@ def qsa_mtp_capture(sparse_backend, topk_indices, forward_batch, layer_id, metad
     has_accept = accept is not None and accept.numel() >= bs
     slot = state.layer_slots[int(layer_id)]
     block_topk = topk_indices.shape[1]
-    width = block_topk * _BLOCK_RATIO + _BLOCK_RATIO - 1 if block_rows else block_topk
+    width = (
+        block_topk * QSA_BLOCK_RATIO + QSA_BLOCK_RATIO - 1 if block_rows else block_topk
+    )
     _mtp_capture_kernel[(bs,)](
         topk_indices,
         topk_indices.stride(0),
@@ -1944,7 +2130,7 @@ def qsa_mtp_capture(sparse_backend, topk_indices, forward_batch, layer_id, metad
         BLOCK=triton.next_power_of_2(width),
         BLOCK_ROWS=block_rows,
         BLOCK_TOPK=block_topk,
-        RATIO=_BLOCK_RATIO,
+        RATIO=QSA_BLOCK_RATIO,
         num_warps=4,
     )
     return True

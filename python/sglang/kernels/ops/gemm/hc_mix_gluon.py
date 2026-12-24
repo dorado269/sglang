@@ -12,6 +12,8 @@ reduces the split partials) while the weights stream in, and then waits for the 
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as ttgl
@@ -593,6 +595,8 @@ def _hcg_up_kernel(
             )
 
 
+# Building layouts takes longer than launching with them.
+@lru_cache(maxsize=None)
 def up_layouts(
     block_m: int,
     block_j: int,
@@ -713,10 +717,12 @@ def launch_up(
     )
 
 
+@lru_cache(maxsize=None)
 def down_layouts(
     block_m: int, block_n: int, bk: int, num_warps: int, num_k: int, mr: int = 16
 ):
-    """(X_SMEM, W_SMEM, X_SMEM_B, W_SMEM_B, V_SMEM, A_SMEM, BLK, ACC) for ``_hcg_down_kernel``."""
+    """(X_SMEM, W_SMEM, X_SMEM_B, W_SMEM_B, V_SMEM, A_SMEM, BLK, BLK3, ACC) for
+    ``_hcg_down_kernel``."""
     nk_p2 = triton.next_power_of_2(num_k)
     nka = nk_p2 if nk_p2 == num_k else nk_p2 // 2
     nkb = max(num_k - nka, 1)
@@ -743,7 +749,8 @@ def down_layouts(
     warp_bases += [[1 << i, 0] for i in range((block_m // 16).bit_length() - 1)]
     warp_bases = (warp_bases + [[0, 0]] * log2_warps)[:log2_warps]
     acc = ttgl.amd.AMDWMMALayout(3, True, warp_bases, [], [16, 16, 32])
-    return x_smem, w_smem, x_smem_b, w_smem_b, v_smem, a_smem, blk, acc
+    blk3 = ttgl.BlockedLayout([1, 1, 8], [1, 1, 32], [1, num_warps, 1], [2, 1, 0])
+    return x_smem, w_smem, x_smem_b, w_smem_b, v_smem, a_smem, blk, blk3, acc
 
 
 def launch_down(
@@ -777,9 +784,8 @@ def launch_down(
     num_k = hs // spb // bk
     nk = triton.next_power_of_2(num_k)
     mr = min(block_m, triton.next_power_of_2(m))
-    x_smem, w_smem, x_smem_b, w_smem_b, v_smem, a_smem, blk, acc = down_layouts(
-        block_m, block_n, bk, num_warps, num_k, mr
-    )
+    layouts = down_layouts(block_m, block_n, bk, num_warps, num_k, mr)
+    x_smem, w_smem, x_smem_b, w_smem_b, v_smem, a_smem, blk, blk3, acc = layouts
     _hcg_down_kernel[grid](
         h,
         y,
@@ -820,6 +826,6 @@ def launch_down(
         BLK=blk,
         ACC=acc,
         BATCH=mr == block_m,
-        BLK3=ttgl.BlockedLayout([1, 1, 8], [1, 1, 32], [1, num_warps, 1], [2, 1, 0]),
+        BLK3=blk3,
         num_warps=num_warps,
     )

@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from sglang.kernels.ops.gemm import hc_mix_opt, hc_mix_twopass
 from sglang.kernels.ops.gemm.hc_mix_opt_prefill import (
     hc_mix_opt_prefill,
+    hc_mix_opt_prefill_min_rows,
     hc_mix_opt_prefill_supported,
 )
 from sglang.srt.layers import hyperconnection
@@ -26,7 +27,8 @@ pytestmark = pytest.mark.skipif(
 HC, HS, R, EPS = 4, 2560, 320, 1e-6
 K = HC * HS
 # Both sides of every tile size, full and partial row blocks.
-ROWS = [1, 7, 385, 512, 513, 768, 769, 1024, 1025, 2048, 2049, 3001, 4096, 4097, 5000]
+ROWS = [1, 7, 97, 256, 320, 321, 512, 513, 768, 769, 1024, 1025, 2048, 2049]
+ROWS += [3001, 4096, 4097, 5000]
 
 
 def _bf16(*shape, scale=1.0):
@@ -190,6 +192,10 @@ def test_declines_operands_the_data_mover_cannot_read():
     assert hc_mix_opt_prefill_supported(h, *args, pending=(h, y, g))
     assert not hc_mix_opt_prefill_supported(shifted, *args)
     assert not hc_mix_opt_prefill_supported(h, *args, pending=(shifted, y, g))
+    norm = _bf16(K + 1)[1:]
+    assert not hc_mix_opt_prefill_supported(h, w_down, w_up, norm, *args[3:])
+    inject = _bf16(HC * K + 1)[1:].view(HC, K)
+    assert not hc_mix_opt_prefill_supported(h, *args[:-1], inject)
 
 
 def test_graphs_with_changing_rows_repeat_bitwise():
@@ -246,7 +252,7 @@ def _layer_weights(layer):
 
 
 @pytest.mark.parametrize("deferred", [False, True])
-@pytest.mark.parametrize("rows", [385, 2047, 2048, 3001])
+@pytest.mark.parametrize("rows", [100, 385, 2047, 2048, 3001])
 @pytest.mark.parametrize("hs, r, hc", [(HS, R, HC), (512, 64, 4), (1024, 128, 2)])
 def test_gated_residual(hs, r, hc, rows, deferred):
     """Two sublayers as their callers run them, against FP64: ``combine`` right away
@@ -276,19 +282,32 @@ def test_gated_residual(hs, r, hc, rows, deferred):
     assert _error(mixed, exact) < 1.1 * _error(plain, exact)
 
 
-def test_gated_residual_starts_where_hc_mix_opt_ends():
+@pytest.mark.parametrize("hs, r", [(HS, R), (HS, 256), (512, 64)])
+def test_gated_residual_starts_at_the_row_limit(hs, r):
     torch.manual_seed(0)
-    layer, mixer = _gated_residual(), _gated_residual(use_combine=False)
-    last = hc_mix_opt.MAX_ROWS
+    layer, mixer = (_gated_residual(hs, r, use_combine=c) for c in (True, False))
+    k = HC * hs
+    limit = hc_mix_opt_prefill_min_rows(r, k)
     with patch.object(
         hyperconnection, "hc_mix_opt_prefill", wraps=hc_mix_opt_prefill
     ) as prefill:
-        layer.mix(_bf16(last, K))
-        mixer.mix(_bf16(last, K))
+        layer.mix(_bf16(limit - 1, k))
+        mixer.mix(_bf16(limit - 1, k))
         prefill.assert_not_called()
-        layer.mix(_bf16(last + 1, K))
-        assert mixer.mix(_bf16(last + 1, K))[1][2] is None
+        layer.mix(_bf16(limit, k))
+        assert mixer.mix(_bf16(limit, k))[1][2] is None
         assert prefill.call_count == 2
+
+
+def test_hc_mix_opt_takes_over_where_the_prefill_mix_is_off():
+    layer = _gated_residual()
+    with (
+        hyperconnection.envs.SGLANG_HIP_HC_MIX_PREFILL.override(False),
+        patch.object(hyperconnection, "hc_mix_opt_prefill") as prefill,
+    ):
+        _, residuals = layer.mix(_bf16(hc_mix_opt.MAX_ROWS, K))
+        prefill.assert_not_called()
+    assert isinstance(residuals[2], hyperconnection._InjectLogits)
 
 
 @pytest.mark.parametrize("reason", ["declined", "batch invariant"])

@@ -1,5 +1,5 @@
-"""commit_gdn_replayssm_after_verify on gfx1250: the conv rollback in one launch writes the
-bits of one fused_conv_window_scatter_with_mask per index set."""
+"""The conv rollback after a verify on gfx1250, ReplaySSM and snapshots: one launch writes
+the bits of one fused_conv_window_scatter_with_mask per index set."""
 
 import sys
 from types import SimpleNamespace
@@ -117,6 +117,31 @@ def test_single_launch_matches_per_set(dtype, track, src_rows, n, dim):
     single = _commit(conv, window, True, **indices)
     assert torch.equal(single.view(torch.int16), reference.view(torch.int16))
     assert not torch.equal(reference, conv)
+
+
+@pytest.mark.parametrize("track", [False, True])
+def test_snapshot_commit_takes_the_same_launch(track):
+    from sglang.kernels.ops.mamba import mamba_state_scatter_triton as scatter
+
+    gen = torch.Generator(device=DEVICE).manual_seed(5)
+    conv, window = _pools(gen, 10240)
+    indices = list(_indices(gen, 11, torch.int64, track).values())
+    results = []
+    for gfx1250 in (False, True):
+        caches = SimpleNamespace(conv=[conv.clone()], intermediate_conv_window=[window])
+        with (
+            mock.patch.object(scatter, "is_gfx1250_supported", return_value=gfx1250),
+            mock.patch.object(
+                scatter,
+                "fused_conv_window_scatter_multi",
+                wraps=scatter.fused_conv_window_scatter_multi,
+            ) as multi,
+        ):
+            scatter.scatter_conv_windows_after_mtp_verify(caches, *indices)
+        assert multi.call_count == int(not gfx1250)
+        results.append(caches.conv[0])
+    assert torch.equal(*(x.view(torch.int16) for x in results))
+    assert not torch.equal(results[0], conv)
 
 
 def test_returns_false_without_launching_on_unfit_inputs():

@@ -19,6 +19,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorO
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
+from sglang.srt.layers.quantization.unquant_hip import a16w16_is_tuned
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -26,6 +27,7 @@ from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_gfx1250_supported, is_hip, is_npu
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.async_probe import maybe_detect_oob
 
 logger = logging.getLogger(__name__)
@@ -55,6 +57,28 @@ def _embed_rows_kernel(
         other=0.0,
     )
     tl.store(out_ptr + t.to(tl.int64) * stride_out + cols, vals, mask=cols < H)
+
+
+def _linear(layer: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    """``layer(x)``; on gfx1250 through aiter's BF16 GEMM table where it has the shape
+    (nn.Linear runs hipBLASLt)."""
+    weight = layer.weight
+    if (
+        _is_gfx1250
+        and use_aiter()
+        and not torch.compiler.is_compiling()
+        and x.is_cuda
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and x.numel() > 0
+    ):
+        rows = x.view(-1, x.shape[-1])
+        if a16w16_is_tuned(rows.shape[0], *weight.shape, False):
+            from aiter.tuned_gemm import tgemm
+
+            out = tgemm.mm(rows, weight.detach(), otype=x.dtype)
+            return out.view(*x.shape[:-1], weight.shape[0])
+    return layer(x)
 
 
 def _embed_rows(weight: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
@@ -440,13 +464,15 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 self.pre_fc_norm_hidden.variance_epsilon,
                 self.hc_count,
             )
-        input_embeds = self.fc_embedding(self.pre_fc_norm_embedding(input_embeds))
+        input_embeds = _linear(
+            self.fc_embedding, self.pre_fc_norm_embedding(input_embeds)
+        )
         orig_shape = hidden_states.shape
         hidden_states = self.pre_fc_norm_hidden(hidden_states)
         decoder_view = hidden_states.view(
             *hidden_states.shape[:-1], self.hc_count, self.hidden_size
         )
-        encoder_inputs = self.fc_hidden(decoder_view)
+        encoder_inputs = _linear(self.fc_hidden, decoder_view)
         return (input_embeds.unsqueeze(-2) + encoder_inputs).view(orig_shape)
 
     def _fuse_standard(

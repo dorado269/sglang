@@ -295,11 +295,19 @@ def _num_cus(device: torch.device) -> int:
 
 
 def _ring_slots(
-    *, num_chunks: int, num_seqs: int, num_programs: int, num_cus: int
+    *,
+    num_chunks: int,
+    num_seqs: int,
+    num_programs: int,
+    num_cus: int,
+    padded_tables: bool,
 ) -> tuple[int, int]:
     """Chunks whose inputs / outputs LDS holds. A program that has a CU for itself loads
     further ahead; sequences of one or two chunks have nothing to load ahead and many
-    programs, and with less LDS each more of them share a CU."""
+    programs, and with less LDS each more of them share a CU. The counts of padded tables
+    say nothing about the batch: they get the ring that fits two or more sequences."""
+    if padded_tables:
+        return 3, 2
     if num_chunks <= 2 * num_seqs:
         return 2, 1
     return (4, 3) if num_programs <= num_cus else (3, 2)
@@ -329,7 +337,10 @@ def launch(
     track_chunk_idx: Optional[torch.Tensor],
     inplace_update: bool,
     chunk_size: int,
+    padded_tables: bool = False,
 ) -> None:
+    """``padded_tables``: cu_seqlens and chunk_offsets are a captured prefill graph's, with
+    empty sequences behind the batch's."""
     Hg, K = k.shape[-2:]
     H, V = u.shape[-2:]
     num_seqs = cu_seqlens.shape[0] - 1
@@ -338,6 +349,7 @@ def launch(
         num_seqs=num_seqs,
         num_programs=num_seqs * H * (V // BLOCK_V),
         num_cus=_num_cus(k.device),
+        padded_tables=padded_tables,
     )
     _state_recurrence_kernel[(num_seqs * H, V // BLOCK_V)](
         k,

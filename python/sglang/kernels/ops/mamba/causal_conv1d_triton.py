@@ -15,6 +15,7 @@ from torch.fx.experimental.symbolic_shapes import guard_or_false
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_gfx1250_supported
@@ -1516,6 +1517,34 @@ def causal_conv1d_update(
         and width == 4
         and stride_inter_step == stride_inter_win
     )
+
+    gluon = (
+        gfx1250_kernels("causal_conv1d_gfx1250", "mamba")
+        if dedup_conv_window and not compiling
+        else None
+    )
+    if gluon is not None and gluon.supports(
+        x=x,
+        conv_state=conv_state,
+        weight=weight,
+        bias=bias,
+        activation=activation,
+        conv_state_indices=conv_state_indices,
+        num_accept_tokens=num_accept_tokens,
+        window=intermediate_conv_window,
+        window_indices=intermediate_state_indices,
+    ):
+        gluon.launch(
+            x=x,
+            conv_state=conv_state,
+            weight=weight,
+            conv_state_indices=conv_state_indices,
+            window=intermediate_conv_window,
+            window_indices=intermediate_state_indices,
+            out=out,
+            pad_slot_id=pad_slot_id,
+        )
+        return out
 
     # prepare retrieve next token buffer strides if provided
     if retrieve_next_token is not None:

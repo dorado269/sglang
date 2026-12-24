@@ -13,9 +13,9 @@ Replaces, bit for bit, the two kernels the served path runs after the router GEM
   reduction: the same 8-wide BF16 loads over a 4096-wide row on 8 warps, so the same
   in-thread tree, lane butterfly and cross-warp sum.
 
-One program per 8 rows (2 up to 1024 rows, for more programs) on 8 warps: the dot
-products in turn over all 8 warps, then one warp per row for the top-k (warp-local
-reductions only; with 2 rows the other warps repeat them).
+One program per 8 rows (2 or 4 in smaller batches, for more programs) on 8 warps: the
+dot products in turn over all 8 warps, then one warp per row for the top-k (warp-local
+reductions only; with fewer rows the other warps repeat them).
 
 Outputs ``topk_weights`` FP32 ``[M, 11]`` and ``topk_ids`` int32 ``[M, 11]``.
 """
@@ -34,6 +34,36 @@ NUM_WARPS = 8
 FLT_MIN: gl.constexpr = gl.constexpr(1.1754943508222875e-38)
 
 
+def _merge_exchange(n: int) -> tuple:
+    """The comparators of Batcher's merge exchange over n (a power of two) values."""
+    pairs, p = [], n // 2
+    while p:
+        q, r, d = n // 2, 0, p
+        while True:
+            pairs += [(i, i + d) for i in range(n - d) if i & p == r]
+            if q == p:
+                break
+            d, q, r = q - p, q // 2, p
+        p //= 2
+    return tuple(pairs)
+
+
+@gluon.jit
+def _logit_key(word, at: gl.constexpr, id_code):
+    hb = ((word >> (16 * at)) & 0xFFFF).to(gl.int32)
+    hb = gl.where((hb & 0x7FFF) > 0x7F80, 0xFF80, hb)
+    hb = gl.where((hb & 0x7F80) == 0, 0, hb)
+    o = gl.where(hb >= 0x8000, 0xFFFF - hb, hb | 0x8000)
+    return (o - 0x8000) * 65536 + id_code
+
+
+@gluon.jit
+def _order(keys, i: gl.constexpr, j: gl.constexpr):
+    """keys with the larger of keys[i] and keys[j] at i, the other at j."""
+    high, low = gl.maximum(keys[i], keys[j]), gl.minimum(keys[i], keys[j])
+    return keys[:i] + (high,) + keys[i + 1 : j] + (low,) + keys[j + 1 :]
+
+
 @gluon.jit
 def _topk_append_kernel(
     logit_ptr,
@@ -50,54 +80,58 @@ def _topk_append_kernel(
     HIDDEN: gl.constexpr,
     BLOCK_H: gl.constexpr,
     ROWS: gl.constexpr,
+    LOADS: gl.constexpr,
     H_LAYOUT: gl.constexpr,
-    ROW_LAYOUT: gl.constexpr,
-    SLOT_LAYOUT: gl.constexpr,
+    LANE_LAYOUT: gl.constexpr,
+    SORT_PAIRS: gl.constexpr,
 ):
     pid = gl.program_id(axis=0)
     r0 = pid * ROWS
-    rows = gl.arange(0, ROWS, layout=gl.SliceLayout(1, ROW_LAYOUT))
-    cols = gl.arange(0, N_ROUTED, layout=gl.SliceLayout(0, ROW_LAYOUT))
-    slots = gl.arange(0, 16, layout=gl.SliceLayout(0, ROW_LAYOUT))
+    rows = gl.arange(0, ROWS, layout=gl.SliceLayout(1, LANE_LAYOUT))
+    lanes = gl.arange(0, 32, layout=gl.SliceLayout(0, LANE_LAYOUT))
     r = r0 + rows
     rmask = r < M
-    logits = gl.load(
-        logit_ptr + r.to(gl.int64)[:, None] * stride_lm + cols[None, :],
-        mask=rmask[:, None],
-        other=0.0,
-    ).to(gl.float32)
+    # Rows past the last one repeat it and are not stored: a masked load costs a branch.
+    r_in = gl.minimum(r, M - 1).to(gl.int64)
+    # Lane l takes the 16 logits from column 16 l on, as four words of four BF16 values.
+    word_ptr = gl.cast(logit_ptr, gl.pointer_type(gl.int64))
+    first = r_in[:, None] * (stride_lm // 4) + lanes[None, :] * 4
+    words = [gl.load(word_ptr + first + q) for q in (0, 1, 2, 3)]
 
-    # The shared-gate logit of each row, with the append kernel's layout and reduction.
+    # The shared-gate logit of each row, with the append kernel's layout and reduction. A
+    # reduction ends in a barrier, so the rows are loaded LOADS at a time ahead of theirs.
     offs_h = gl.arange(0, BLOCK_H, layout=H_LAYOUT)
     mask_h = offs_h < HIDDEN
-    w = gl.load(wg_ptr + offs_h, mask=mask_h, other=0.0).to(gl.float32)
-    shared = gl.zeros([ROWS], gl.float32, layout=gl.SliceLayout(1, ROW_LAYOUT))
-    for i in gl.static_range(ROWS):
-        ri = r0 + i
-        h = gl.load(
-            x_ptr + ri.to(gl.int64) * stride_xm + offs_h,
-            mask=mask_h & (ri < M),
-            other=0.0,
-        ).to(gl.float32)
-        logit = gl.sum(h * w, axis=0)
-        shared = gl.where(rows == i, logit, shared)
+    w = gl.load(wg_ptr + offs_h, mask=mask_h, other=0.0)
+    shared = gl.zeros([ROWS], gl.float32, layout=gl.SliceLayout(1, LANE_LAYOUT))
+    for first_row in gl.static_range(0, ROWS, LOADS):
+        hidden = ()
+        for i in gl.static_range(LOADS):
+            ri = gl.minimum(r0 + first_row + i, M - 1).to(gl.int64)
+            h = gl.load(x_ptr + ri * stride_xm + offs_h, mask=mask_h, other=0.0)
+            hidden = hidden + (h,)
+        for i in gl.static_range(LOADS):
+            logit = gl.sum(hidden[i].to(gl.float32) * w.to(gl.float32), axis=0)
+            shared = gl.where(rows == first_row + i, logit, shared)
 
     # One int32 key per logit: the order-preserving 16-bit code of its BF16 value in the
     # high half, 65535 - id in the low half, so one max reduction yields the largest
     # logit and, among equal ones, the lowest id. A NaN keys as -inf; -0.0 and the
     # denormals key as +0.0 (equal in aiter's flushing float compare).
-    hb = (logits.to(gl.int32, bitcast=True) >> 16) & 0xFFFF
-    hb = gl.where((hb & 0x7FFF) > 0x7F80, 0xFF80, hb)
-    hb = gl.where((hb & 0x7F80) == 0, 0, hb)
-    o = gl.where(hb >= 0x8000, 0xFFFF - hb, hb | 0x8000)
-    key = (o - 0x8000) * 65536 + (65535 - cols[None, :])
-    key = gl.where(rmask[:, None], key, -2147483647)
-    out_ids = gl.full([ROWS, 16], N_ROUTED, gl.int32, layout=ROW_LAYOUT)
-    out_w = gl.zeros([ROWS, 16], gl.float32, layout=ROW_LAYOUT)
-    denom = gl.zeros([ROWS], gl.float32, layout=gl.SliceLayout(1, ROW_LAYOUT))
-    lmax = gl.zeros([ROWS], gl.float32, layout=gl.SliceLayout(1, ROW_LAYOUT))
+    code = 65535 - lanes[None, :] * 16
+    keys = ()
+    for n in gl.static_range(16):
+        keys = keys + (_logit_key(words[n // 4], n % 4, code - n),)
+    # A lane's keys in order: each pass then only compares the lanes' first ones, and the
+    # lane that held the largest moves its list up.
+    for n in gl.static_range(len(SORT_PAIRS)):
+        keys = _order(keys, SORT_PAIRS[n][0], SORT_PAIRS[n][1])
+    out_ids = gl.full([ROWS, 32], N_ROUTED, gl.int32, layout=LANE_LAYOUT)
+    out_w = gl.zeros([ROWS, 32], gl.float32, layout=LANE_LAYOUT)
+    denom = gl.zeros([ROWS], gl.float32, layout=gl.SliceLayout(1, LANE_LAYOUT))
+    lmax = gl.zeros([ROWS], gl.float32, layout=gl.SliceLayout(1, LANE_LAYOUT))
     for k in gl.static_range(TOPK):
-        kmax = gl.max(key, axis=1)
+        kmax = gl.max(keys[0], axis=1)
         idx = 65535 - (kmax & 0xFFFF)
         ob = (kmax >> 16) + 0x8000
         vb = gl.where(ob >= 0x8000, ob & 0x7FFF, 0xFFFF - ob)
@@ -109,21 +143,23 @@ def _topk_append_kernel(
         # A row with no finite logit routes at weight 0.
         e = gl.where(lmax == float("-inf"), 0.0, e)
         denom += e
-        out_ids = gl.where(slots[None, :] == k, idx[:, None], out_ids)
-        out_w = gl.where(slots[None, :] == k, e[:, None], out_w)
-        key = gl.where(key == kmax[:, None], -2147483647, key)
+        out_ids = gl.where(lanes[None, :] == k, idx[:, None], out_ids)
+        out_w = gl.where(lanes[None, :] == k, e[:, None], out_w)
+        taken = keys[0] == kmax[:, None]
+        rest = ()
+        for n in gl.static_range(TOPK - 1 - k):
+            rest = rest + (gl.where(taken, keys[n + 1], keys[n]),)
+        keys = rest
     inv = 1.0 / denom
     scaled = out_w * inv[:, None]
     scaled = gl.where(scaled < FLT_MIN, 0.0, scaled)
     out_w = gl.where((denom != 0.0)[:, None], scaled, out_w)
     sig = 1.0 / (1.0 + gl.exp(-shared)) * shared_scale
-    out_w = gl.where(slots[None, :] == TOPK, sig[:, None], out_w)
-    omask = rmask[:, None] & (slots[None, :] <= TOPK)
-    optr = r.to(gl.int64)[:, None] * (TOPK + 1) + slots[None, :]
-    ptr_l = gl.convert_layout(optr, SLOT_LAYOUT)
-    msk_l = gl.convert_layout(omask.to(gl.int32), SLOT_LAYOUT) != 0
-    gl.store(ids_ptr + ptr_l, gl.convert_layout(out_ids, SLOT_LAYOUT), mask=msk_l)
-    gl.store(wts_ptr + ptr_l, gl.convert_layout(out_w, SLOT_LAYOUT), mask=msk_l)
+    out_w = gl.where(lanes[None, :] == TOPK, sig[:, None], out_w)
+    omask = rmask[:, None] & (lanes[None, :] <= TOPK)
+    optr = r.to(gl.int64)[:, None] * (TOPK + 1) + lanes[None, :]
+    gl.store(ids_ptr + optr, out_ids, mask=omask)
+    gl.store(wts_ptr + optr, out_w, mask=omask)
 
 
 def supported(router_logits, x, shared_weight) -> bool:
@@ -132,6 +168,7 @@ def supported(router_logits, x, shared_weight) -> bool:
         and router_logits.shape[1] == N_ROUTED
         and router_logits.dtype == torch.bfloat16
         and router_logits.stride(1) == 1
+        and router_logits.stride(0) % 4 == 0
         and x.dim() == 2
         and x.shape[0] == router_logits.shape[0]
         and x.shape[1] == HIDDEN
@@ -145,7 +182,7 @@ def supported(router_logits, x, shared_weight) -> bool:
 
 
 def _rows_per_program(m: int) -> int:
-    return ROWS if m > 1024 else 2
+    return 2 if m <= 1536 else 4 if m <= 5120 else ROWS
 
 
 def qwen38_topk_append(router_logits, x, shared_weight, shared_scale, rows=None):
@@ -171,9 +208,10 @@ def qwen38_topk_append(router_logits, x, shared_weight, shared_scale, rows=None)
         HIDDEN=HIDDEN,
         BLOCK_H=triton.next_power_of_2(HIDDEN),
         ROWS=rows,
+        LOADS=min(rows, 4),
         H_LAYOUT=gl.BlockedLayout([8], [32], [NUM_WARPS], [0]),
-        ROW_LAYOUT=gl.BlockedLayout([1, 16], [1, 32], [NUM_WARPS, 1], [1, 0]),
-        SLOT_LAYOUT=gl.BlockedLayout([1, 1], [1, 32], [NUM_WARPS, 1], [1, 0]),
+        LANE_LAYOUT=gl.BlockedLayout([1, 1], [1, 32], [NUM_WARPS, 1], [1, 0]),
+        SORT_PAIRS=_merge_exchange(16),
         num_warps=NUM_WARPS,
     )
     return wts, ids

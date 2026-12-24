@@ -183,9 +183,10 @@ class TestInTreeTables(CustomTestCase):
                 rel = (out.float() - ref).norm() / ref.norm()
                 self.assertLess(rel.item(), 0.02)
 
-    def test_gfx1250_prefill_rows_are_picked_and_accurate(self):
-        """The rows between powers of two of the N=2560 K=6144 FP8 GEMM and the N=512
-        K=2560 BF16 rows are what aiter's lookup returns, also for an M that pads to one
+    def test_gfx1250_rows_are_picked_and_accurate(self):
+        """The rows between powers of two of the N=2560 K=6144 FP8 GEMM, those of the packed
+        N=16640 GDN input projection and of the N=640 QSA indexer, and the BF16 rows of the
+        N=512 router, the N=10240 PLE key projection and the N=248320 LM head are what aiter's lookup returns, also for an M that pads to one
         (its last tile is partial), and their kernels are as close to an FP32 product as
         FP8 / BF16 inputs allow."""
         import torch
@@ -212,45 +213,61 @@ class TestInTreeTables(CustomTestCase):
             return ((out.float() - ref).norm() / ref.norm()).item()
 
         torch.manual_seed(0)
-        n, k = 2560, 6144
-        path, kernels = installed_rows(tables.A8W8_BPRESHUFFLE, n, k)
         fp8 = aiter.dtypes.fp8
-        w = (torch.randn(n, k, device="cuda") / 4).to(fp8)
-        w_scale = torch.rand(n, 1, device="cuda") + 0.5
-        w_shuffled = shuffle_weight(w, (16, 16))
-        tuned = sorted(m for m in kernels if m & (m - 1))
-        for m, row in [*zip(tuned, tuned), (321, 352), (801, 832)]:
-            with self.subTest(n=n, m=m):
-                config = gemm_op_a8w8.get_GEMM_config_with_quant_type(
-                    m, n, k, fp8, path
-                )
-                self.assertEqual(config["kernelName"], kernels[row])
-                x = (torch.randn(m, k, device="cuda") / 4).to(fp8)
-                x_scale = torch.rand(m, 1, device="cuda") + 0.5
-                out = aiter.gemm_a8w8_bpreshuffle(
-                    x, w_shuffled, x_scale, w_scale, dtype=torch.bfloat16
-                )
-                ref = (x.float() @ w.float().t()) * x_scale * w_scale.t()
-                self.assertLess(rel_err(out, ref), 5e-3)
-
-        n, k = 512, 2560
-        _, kernels = installed_rows(tables.GEMM_BF16, n, k)
-        bf16 = torch.bfloat16
-        w = torch.randn(n, k, device="cuda", dtype=bf16) / 16
-        for m, row in (
-            (2048, 2048),
-            (3000, 4096),
-            (4096, 4096),
-            (8192, 8192),
-            (16384, 16384),
+        packed = ((4, 4), (24, 32), (96, 128), (200, 256), (300, 512), (668, 1024))
+        indexer = ((12, 16), (40, 48), (60, 64), (96, 128), (400, 512), (668, 1024))
+        for n, k, picks in (
+            (2560, 6144, None),
+            (16640, 2560, packed),
+            (640, 2560, indexer),
         ):
-            with self.subTest(n=n, m=m):
-                config = get_GEMM_A16W16_config(m, n, k, False, str(bf16), str(bf16))
-                self.assertEqual(config["kernelName"], kernels[row])
-                x = torch.randn(m, k, device="cuda", dtype=bf16)
-                self.assertLess(
-                    rel_err(tgemm.mm(x, w), x.float() @ w.float().t()), 5e-3
-                )
+            path, kernels = installed_rows(tables.A8W8_BPRESHUFFLE, n, k)
+            w = (torch.randn(n, k, device="cuda") / 4).to(fp8)
+            w_scale = torch.rand(n, 1, device="cuda") + 0.5
+            w_shuffled = shuffle_weight(w, (16, 16))
+            if picks is None:
+                tuned = sorted(m for m in kernels if m & (m - 1))
+                picks = [*zip(tuned, tuned), (321, 352), (801, 832)]
+            for m, row in picks:
+                with self.subTest(n=n, m=m):
+                    config = gemm_op_a8w8.get_GEMM_config_with_quant_type(
+                        m, n, k, fp8, path
+                    )
+                    self.assertEqual(config["kernelName"], kernels[row])
+                    x = (torch.randn(m, k, device="cuda") / 4).to(fp8)
+                    x_scale = torch.rand(m, 1, device="cuda") + 0.5
+                    out = gemm_op_a8w8.gemm_a8w8_bpreshuffle_flydsl(
+                        x,
+                        w_shuffled,
+                        x_scale,
+                        w_scale,
+                        torch.empty(m, n, dtype=torch.bfloat16, device="cuda"),
+                        config,
+                    )
+                    ref = (x.float() @ w.float().t()) * x_scale * w_scale.t()
+                    self.assertLess(rel_err(out, ref), 5e-3)
+
+        k = 2560
+        bf16 = torch.bfloat16
+        projection = ((2048, 2048), (3000, 4096), (8192, 8192), (16384, 16384))
+        lm_head = (
+            *((24, 32), (129, 144), (170, 176), (200, 256), (300, 320), (400, 512)),
+            *((516, 544), (640, 640), (668, 672), (770, 800), (900, 1024)),
+        )
+        ple_key = ((20, 32), (40, 48), (96, 96), (170, 176), (540, 544), (668, 672))
+        for n, picks in ((512, projection), (10240, ple_key), (248320, lm_head)):
+            _, kernels = installed_rows(tables.GEMM_BF16, n, k)
+            w = torch.randn(n, k, device="cuda", dtype=bf16) / 16
+            for m, row in picks:
+                with self.subTest(n=n, m=m):
+                    config = get_GEMM_A16W16_config(
+                        m, n, k, False, str(bf16), str(bf16)
+                    )
+                    self.assertEqual(config["kernelName"], kernels[row])
+                    x = torch.randn(m, k, device="cuda", dtype=bf16)
+                    self.assertLess(
+                        rel_err(tgemm.mm(x, w), x.float() @ w.float().t()), 5e-3
+                    )
 
 
 class TestTritonJson(CustomTestCase):

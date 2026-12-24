@@ -190,8 +190,10 @@ class TestGfx1250GDNPrefill(CustomTestCase):
                 for _ in range(3):
                     state = x.pool.clone()
                     o, h = gdn_gfx1250_gluon.chunk_gdn_h_o(
-                        q, k, w, u, g, A_qk, D**-0.5, state, x.idx, x.cu, ci, True, True
-                    )
+                        q, k, w, u, g, A_qk, D**-0.5, state, x.idx, x.cu, ci,
+                        inplace_update=True,
+                        chunk_offsets=prepare_chunk_offsets(x.cu, BT),
+                    )  # fmt: skip
                     self.assertTrue(torch.equal(o, o0))
                     self.assertTrue(torch.equal(h, h0))
                     self.assertTrue(torch.equal(state, state0))
@@ -329,16 +331,16 @@ class TestGfx1250GDNPrefill(CustomTestCase):
                 **checkpoints,
                 **_gates(x),
             )
-            g, beta = fused_gdn_gating(x.A_log, x.a, x.b, x.dt_bias)
-            self.assertEqual(beta.dtype, torch.float32)
             captured = dict(
-                g=g,
-                beta=beta,
+                g=None,
+                beta=None,
+                output=None,
                 chunk_indices=prepare_chunk_indices(x.cu, BT),
                 chunk_offsets=prepare_chunk_offsets(x.cu, BT),
                 track_state=None,
                 needs_track_state=True,
                 track_chunk_idx=None,
+                **_gates(x),
             )
             results = []
             for name, call, expected in (
@@ -368,19 +370,58 @@ class TestGfx1250GDNPrefill(CustomTestCase):
             for got, want in zip(*results):
                 self.assertTrue(torch.equal(got, want))
 
+    def test_host_lengths_replace_the_device_read(self):
+        """The backend builds the chunk tables from the lengths the host has. Reading the
+        device ones instead makes the launch of a prefill wait for the step before it."""
+        kernel = gdn_gfx1250.Gfx1250GDNKernel()
+        # fused, split, below one chunk (the Triton extend), an empty last sequence
+        for lens in ((700, 65), (6000, 1, 64), (1, 30), (300, 129, 0)):
+            x = _inputs(lens)
+
+            def extend(prefill_metadata):
+                state = x.pool.clone()
+                o, _, h = kernel.extend(
+                    x.q,
+                    x.k,
+                    x.v,
+                    None,
+                    None,
+                    ssm_states=state,
+                    cache_indices=x.idx,
+                    query_start_loc=x.cu,
+                    prefill_metadata=prefill_metadata,
+                    needs_track_state=True,
+                    **_gates(x),
+                )
+                return o, state, h
+
+            with self.subTest(lens=lens):
+                want = extend(None)
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    tables = kernel.build_prefill_metadata(lens, cu_seqlens=x.cu)
+                    got = extend(tables)
+                finally:
+                    torch.cuda.set_sync_debug_mode("default")
+                for table, prepare in zip(
+                    tables, (prepare_chunk_indices, prepare_chunk_offsets)
+                ):
+                    self.assertEqual(table.tolist(), prepare(x.cu, BT).tolist())
+                # Lengths without the padding sequences of cu: the device read stays.
+                self.assertIsNone(
+                    kernel.build_prefill_metadata(lens[:-1], cu_seqlens=x.cu)
+                )
+                for a, b in zip(got, want):
+                    self.assertTrue(torch.equal(a, b))
+
     def test_other_calls_take_the_triton_extend(self):
-        """Bitwise the Triton extend with fused_gdn_gating's gates: a captured prefill
-        graph's static tables, a batch shorter than a chunk, the fp32 track snapshot."""
+        """Bitwise the Triton extend with fused_gdn_gating's gates: a batch shorter than a
+        chunk, the fp32 track snapshot."""
 
         def never(*args, **kwargs):
             raise AssertionError("took the fused chain")
 
         def extra_args(case, x):
-            if case == "captured tables":
-                return dict(
-                    chunk_indices=prepare_chunk_indices(x.cu, BT),
-                    chunk_offsets=prepare_chunk_offsets(x.cu, BT),
-                )
             if case == "track snapshot":
                 return dict(
                     track_state=torch.zeros_like(x.pool[: len(x.lens)]),
@@ -390,7 +431,7 @@ class TestGfx1250GDNPrefill(CustomTestCase):
                 )
             return {}
 
-        for case in ("captured tables", "short batch", "track snapshot"):
+        for case in ("short batch", "track snapshot"):
             with self.subTest(case):
                 x = _inputs((1, 30) if case == "short batch" else (65, 100))
                 g, beta = fused_gdn_gating(x.A_log, x.a, x.b, x.dt_bias)

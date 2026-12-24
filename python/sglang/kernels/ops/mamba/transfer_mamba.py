@@ -15,8 +15,9 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.srt.utils import is_gfx1250_supported
 
 if TYPE_CHECKING:
     import torch
@@ -24,15 +25,24 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Blocks of a launch, and the bytes of a slot that one block copies (0: all of them). One
+# block has 32 KiB in flight, which mapped host memory answers at a fraction of the link's
+# bandwidth; a state restored that way holds up the forward that starts from it.
+BLOCK_QUOTA, SEGMENT_SIZE = (32, 32 * 1024) if is_gfx1250_supported() else (2, 0)
+
 
 @cache_once
-def _jit_transfer_mamba_module() -> Module:
+def _jit_transfer_mamba_module(
+    block_quota: int = BLOCK_QUOTA, segment_size: int = SEGMENT_SIZE
+) -> Module:
+    args = make_cpp_args(block_quota, segment_size)
     return load_jit(
         "transfer_mamba",
+        *args,
         cuda_files=["kvcacheio/transfer_mamba.cuh"],
         cuda_wrappers=[
-            ("transfer_kv_mamba_pf_lf", "&TransferMambaKernel::run_pf_lf"),
-            ("transfer_kv_mamba_lf_pf", "&TransferMambaKernel::run_lf_pf"),
+            ("transfer_kv_mamba_pf_lf", f"&TransferMambaKernel<{args}>::run_pf_lf"),
+            ("transfer_kv_mamba_lf_pf", f"&TransferMambaKernel<{args}>::run_lf_pf"),
         ],
     )
 

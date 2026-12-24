@@ -388,12 +388,15 @@ class QSAIndexer(MultiPlatformOp):
         if is_extend:
             # Extend chunks are group-aligned; each planned group lies in this forward,
             # so read its members from the packed chunk tensors.
-            member_rows = metadata.compress_member_rows.long()
-            group_locs = member_rows[:, None] + torch.arange(
-                self.compress_ratio, device=member_rows.device, dtype=torch.long
-            )
             source_keys = token_k
-            group_locs = group_locs.clamp_max(source_keys.shape[0] - 1)
+            if metadata.prefill_tables is not None:
+                group_locs = metadata.prefill_tables.group_locs
+            else:
+                member_rows = metadata.compress_member_rows.long()
+                group_locs = member_rows[:, None] + torch.arange(
+                    self.compress_ratio, device=member_rows.device, dtype=torch.long
+                )
+                group_locs = group_locs.clamp_max(source_keys.shape[0] - 1)
             source_rope = metadata.extend_rope_matrix
             if source_rope is None:
                 source_rope = build_rope_position_matrix(
@@ -569,6 +572,7 @@ class QSAIndexer(MultiPlatformOp):
         *,
         defer_expansion: bool = False,
         out: Optional[torch.Tensor] = None,
+        row_lengths: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Top-k token selection for packed prefill rows.
 
@@ -581,7 +585,8 @@ class QSAIndexer(MultiPlatformOp):
         the row's start either way.
 
         ``out``: an int32 buffer of at least ``rows`` contiguous rows of the
-        output's width; the result is then ``out[:rows]``, written in place."""
+        output's width; the result is then ``out[:rows]``, written in place.
+        ``row_lengths``: ``row_ends - row_starts`` as int32 where the caller has it."""
         rows = q.shape[0]
         width = (
             self.block_topk
@@ -622,7 +627,8 @@ class QSAIndexer(MultiPlatformOp):
         # and the copy.
         glue = _is_gfx1250 and relative and q.is_cuda and compressed_keys.shape[0] > 0
         if glue:
-            row_lengths = (row_ends - row_starts).to(torch.int32)
+            if row_lengths is None:
+                row_lengths = (row_ends - row_starts).to(torch.int32)
             row_offsets = block_buffer = None
             row_offsets_stride = 0
         for row_start in range(0, rows, row_chunk_size):
@@ -1051,8 +1057,11 @@ class QSAIndexer(MultiPlatformOp):
                 self.layer_id, query_positions, query_sequence_ids=query_sequence_ids
             )
         )
-        row_sequence_lengths = sequence_lengths.index_select(
-            0, query_sequence_ids.long()
+        tables = indexer_metadata.prefill_tables if layout is None else None
+        row_sequence_lengths = (
+            tables.row_sequence_lengths
+            if tables is not None
+            else sequence_lengths.index_select(0, query_sequence_ids.long())
         )
         selected = self.select_prefill_tokens(
             q,
@@ -1070,6 +1079,7 @@ class QSAIndexer(MultiPlatformOp):
             ),
             defer_expansion=layout is not None,
             out=out if layout is None else None,
+            row_lengths=None if tables is None else tables.row_lengths,
         )
         if layout is not None:
             selected = self._exchange_prefill_blocks(

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.kernels.ops.mamba.transfer_mamba import _jit_transfer_mamba_module
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
@@ -434,6 +435,68 @@ def test_captured_mamba_state_round_trip(layout, io_backend, kind):
         assert not torch.count_nonzero(extra[[0, 2, 3, 5]])
     finally:
         host.destroy()
+
+
+# Bytes a block of the transfer kernel copies at a time.
+STEP = 16 * 1024
+
+
+# One block a slot, one block for everything, fewer and more blocks than segments.
+@pytest.mark.parametrize(
+    "block_quota,segment_size", [(2, 0), (1, STEP), (8, 4 * STEP), (32, 4 * STEP)]
+)
+# Below a step, one segment and its neighbours, a slot of several segments.
+@pytest.mark.parametrize(
+    "size", [16, STEP - 16, 4 * STEP, 4 * STEP + 16, 13 * STEP + 48]
+)
+@pytest.mark.parametrize("count", [1, 5])
+def test_segments_cover_the_named_slots_and_nothing_else(
+    block_quota, segment_size, size, count
+):
+    module = _jit_transfer_mamba_module(
+        block_quota=block_quota, segment_size=segment_size
+    )
+    host_ids, device_ids = [7, 0, 11, 4, 9][:count], [2, 10, 3, 0, 6][:count]
+    host_index = torch.tensor(host_ids, device=DEVICE)
+    device_index = torch.tensor(device_ids, device=DEVICE)
+
+    def random_bytes(*shape):
+        return torch.randint(0, 256, (*shape, size), dtype=torch.uint8)
+
+    host = random_bytes(SIZE, NUM_LAYERS).pin_memory()
+    layers = random_bytes(NUM_LAYERS, SIZE).to(DEVICE)
+    expected = layers.cpu()
+    for layer in range(NUM_LAYERS):
+        module.transfer_kv_mamba_pf_lf(
+            host,
+            layers[layer],
+            host_index,
+            device_index,
+            layer,
+            size,
+            size * NUM_LAYERS,
+        )
+        expected[layer, device_ids] = host[host_ids, layer]
+    torch.cuda.synchronize()
+    assert torch.equal(layers.cpu(), expected)
+
+    layers.copy_(random_bytes(NUM_LAYERS, SIZE))
+    layer_ptrs = torch.tensor(
+        [layer.data_ptr() for layer in layers], dtype=torch.uint64, device=DEVICE
+    )
+    expected = host.clone()
+    module.transfer_kv_mamba_lf_pf(
+        layer_ptrs,
+        host,
+        device_index,
+        host_index,
+        size,
+        size * NUM_LAYERS,
+        NUM_LAYERS,
+    )
+    torch.cuda.synchronize()
+    expected[host_ids] = layers.cpu()[:, device_ids].transpose(0, 1)
+    assert torch.equal(host, expected)
 
 
 def test_slot_side_states_take_the_transfer_kernel():

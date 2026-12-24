@@ -3748,8 +3748,9 @@ def per_token_fp8_linear_applies(linear: torch.nn.Module) -> bool:
         and getattr(linear, "input_scale", None) is None
         and getattr(linear, "weight_scale", None) is not None
         and linear.bias is None
-        and getattr(linear, "input_size_per_partition", None)
-        == getattr(linear, "input_size", None)
+        # Only a row-parallel layer has input_size_per_partition; the others take whole rows.
+        and getattr(linear, "input_size_per_partition", linear.input_size)
+        == linear.input_size
         and not getattr(linear, "use_decode_attn_tp", False)
         and not torch.compiler.is_compiling()
         and not get_forward().sp_active

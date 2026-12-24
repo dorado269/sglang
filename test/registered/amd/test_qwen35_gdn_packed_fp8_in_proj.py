@@ -14,14 +14,14 @@ register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 class _FP8Linear(torch.nn.Module):
-    def __init__(self, rows, processed=True):
+    def __init__(self, rows, processed=True, columns=4096):
         super().__init__()
         from sglang.srt.layers.quantization.quark.schemes.quark_w8a8_fp8 import (
             QuarkW8A8Fp8,
         )
 
         self.weight = torch.nn.Parameter(
-            torch.randn(rows, 4096, device="cuda").to(torch.float8_e4m3fn),
+            torch.randn(rows, columns, device="cuda").to(torch.float8_e4m3fn),
             requires_grad=False,
         )
         self.weight_scale = torch.nn.Parameter(
@@ -35,6 +35,7 @@ class _FP8Linear(torch.nn.Module):
         if processed:
             self.scheme.process_weights_after_loading(self)
         self.bias = None
+        self.input_size = 4096
         self.quant_method = object()
 
     def forward(self, x):
@@ -56,11 +57,21 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
         # BF16 there and nothing is packed.
         cls.tp_sizes = (2,) if qwen3_5._is_gfx1250 else (2, 4)
 
-    def make_gdn(self, tp, pp_size=1, model_type="qwen3_5_moe_text", processed=True):
+    def make_gdn(
+        self,
+        tp,
+        pp_size=1,
+        model_type="qwen3_5_moe_text",
+        processed=True,
+        widths=(20480, 128),
+        columns=4096,
+        monokernel=False,
+    ):
+        qkvz, ba = (_FP8Linear(width // tp, processed, columns) for width in widths)
         gdn = types.SimpleNamespace(
             config=types.SimpleNamespace(model_type=model_type),
-            in_proj_qkvz=_FP8Linear(20480 // tp, processed),
-            in_proj_ba=_FP8Linear(128 // tp, processed),
+            in_proj_qkvz=qkvz,
+            in_proj_ba=ba,
             _fused_in_proj_weight=None,
             _fused_in_proj_scale=None,
             _fused_in_proj_sources=None,
@@ -83,6 +94,13 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
                 self.module,
                 "get_lora",
                 return_value=types.SimpleNamespace(enable_lora=False, lora_paths=None),
+            ),
+            patch.object(
+                self.module,
+                "get_exec",
+                return_value=types.SimpleNamespace(
+                    kernel=types.SimpleNamespace(enable_amd_monokernel=monokernel)
+                ),
             ),
             patch.dict(os.environ, {"SGLANG_QWEN35_PACKED_IN_PROJ": "1"}),
         ):
@@ -113,6 +131,106 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
                         self.assertTrue(
                             all(torch.equal(a, b) for a, b in zip(got, expected))
                         )
+
+    def test_long_prefill_quantizes_its_input_once(self):
+        """Column-parallel projections, which have no input_size_per_partition, share it."""
+        if not self.module._is_gfx1250:
+            self.skipTest("the shared quantization is gfx1250's")
+        gdn = self.make_gdn(self.tp_sizes[-1])
+        rows = self.module._PACKED_FP8_IN_PROJ_MAX_ROWS + 1
+        x = torch.randn(rows, 4096, device="cuda", dtype=torch.bfloat16)
+        quant = self.module.per_token_group_quant_fp8
+        with patch.object(
+            self.module, "per_token_group_quant_fp8", wraps=quant
+        ) as shared:
+            got = self.gdn_cls._forward_input_proj(gdn, x)
+        self.assertEqual(shared.call_count, 1)
+        expected = (gdn.in_proj_qkvz(x)[0], gdn.in_proj_ba(x)[0])
+        self.assertTrue(all(torch.equal(a, b) for a, b in zip(got, expected)))
+
+    def test_wide_padding_only_where_the_gemm_is_tuned(self):
+        """Tuned at a multiple of 256 columns: the packed weight grows to it, with zero
+        rows. Untuned, as at this K: it stays at the multiple of 64."""
+        if not self.module._is_gfx1250:
+            self.skipTest("the 256-column tiles are gfx1250's")
+        tp = self.tp_sizes[-1]
+        narrow = self.make_gdn(tp)
+        with patch(
+            "aiter.ops.gemm_op_a8w8.get_GEMM_config_with_quant_type",
+            return_value={"libtype": "flydsl"},
+        ) as lookup:
+            wide = self.make_gdn(tp)
+        width = sum(p.weight.shape[1] for p in (wide.in_proj_qkvz, wide.in_proj_ba))
+        self.assertEqual(lookup.call_args.args[1] % 256, 0)
+        self.assertEqual(wide._fused_in_proj_weight.shape[0], lookup.call_args.args[1])
+        self.assertLess(narrow._fused_in_proj_weight.shape[0] - width, 64)
+        self.assertFalse(wide._fused_in_proj_weight[width:].to(torch.float32).any())
+
+    def test_tuned_width_does_not_read_its_padding(self):
+        """Qwen3.8-Flash-Next's 16384 + 96 columns take the 256-column tiles' width. The
+        added columns are zero weights whose outputs are dropped: q/k/v/z/b/a keep their
+        bits against the separate projections, and with garbage in the padding too."""
+        from aiter.jit.utils.chip_info import get_cu_num
+
+        from sglang.srt.utils.aiter_tuned_tables import install_aiter_tuned_tables
+
+        if not self.module._is_gfx1250 or get_cu_num() != 256:
+            self.skipTest("the rows are tuned for gfx1250 with 256 CUs")
+        install_aiter_tuned_tables()
+        gdn = self.make_gdn(
+            1, model_type="qwen4_exp_text", widths=(16384, 96), columns=2560
+        )
+        weight, scale = gdn._fused_in_proj_weight, gdn._fused_in_proj_scale
+        self.assertEqual(weight.shape, (16640, 2560))
+        self.assertFalse(weight[16480:].float().any())
+        torch.manual_seed(0)
+        for m in (4, 48, 400, 768):
+            with self.subTest(tokens=m):
+                x = torch.randn(m, 2560, device="cuda", dtype=torch.bfloat16)
+                expected = (gdn.in_proj_qkvz(x)[0], gdn.in_proj_ba(x)[0])
+                for padding in (0.0, 100.0):
+                    weight[16480:], scale[16480:] = padding, 1.0 + padding
+                    got = self.gdn_cls._forward_input_proj(gdn, x)
+                    self.assertEqual([y.shape[1] for y in got], [16384, 96])
+                    self.assertIs(got[0]._base, got[1]._base)
+                    self.assertEqual(got[0]._base.shape, (m, 16640))
+                    for actual, reference in zip(got, expected):
+                        self.assertTrue(torch.equal(actual, reference))
+
+    def test_monokernel_keeps_the_width_it_reads(self):
+        """The AMD monokernel launches on the packed weight in place and takes 16384 + 96
+        columns at 16512 only: with it no 256-column padding, and the same outputs."""
+        from aiter.jit.utils.chip_info import get_cu_num
+
+        from sglang.srt.utils.aiter_tuned_tables import install_aiter_tuned_tables
+
+        if not self.module._is_gfx1250 or get_cu_num() != 256:
+            self.skipTest("the rows are tuned for gfx1250 with 256 CUs")
+        install_aiter_tuned_tables()
+        packed = {}
+        for monokernel, width in ((True, 16512), (False, 16640)):
+            torch.manual_seed(0)
+            gdn = self.make_gdn(
+                1,
+                model_type="qwen4_exp_text",
+                widths=(16384, 96),
+                columns=2560,
+                monokernel=monokernel,
+            )
+            self.assertEqual(gdn._fused_in_proj_weight.shape, (width, 2560))
+            self.assertEqual(gdn._fused_in_proj_scale.shape, (width, 1))
+            packed[monokernel] = gdn
+        for name in ("_fused_in_proj_weight", "_fused_in_proj_scale"):
+            on, off = (getattr(packed[key], name) for key in (True, False))
+            self.assertTrue(torch.equal(on.float(), off[:16512].float()))
+        for m in (1, 4, 48, 256, 400, 768, 1025):
+            with self.subTest(tokens=m):
+                x = torch.randn(m, 2560, device="cuda", dtype=torch.bfloat16)
+                on, off = (
+                    self.gdn_cls._forward_input_proj(packed[key], x)
+                    for key in (True, False)
+                )
+                self.assertTrue(all(torch.equal(a, b) for a, b in zip(on, off)))
 
     def test_replaced_parameters_disable_cached_projection(self):
         gdn = self.make_gdn(self.tp_sizes[-1])

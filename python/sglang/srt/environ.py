@@ -2297,7 +2297,8 @@ class Envs:
     SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS = EnvInt(128)
     # Experimental: breakable prefill CUDA graphs capture the Triton GDN extend
     # instead of breaking at every GDN layer (layers/attention/linear/
-    # gdn_prefill_graph.py).
+    # gdn_prefill_graph.py). Unset, a kernel may ask for it (gfx1250:
+    # LinearAttnKernelBase.prefers_prefill_graph); 0 restores the eager break.
     SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND = EnvBool(_nv_mega_default)
     # Sequences a captured GDN extend bucket accepts (at most the request pool); a
     # larger prefill batch runs the step eagerly. Bounds the padded grids and scratch.

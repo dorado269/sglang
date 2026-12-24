@@ -8,6 +8,9 @@ ahead of the WMMAs. An invalid slot is replaced by an out-of-bounds row, which
 the TDM zero-fills without a memory access, and masked to -inf in the scores.
 The q, K, V and accumulator tiles take about 460 VGPRs, so the launch asks for
 two waves per SIMD; deeper rings or more waves per SIMD run out of LDS or spill.
+
+``FRESH`` is the contract of ``_sparse_gqa_prefill``: the K/V rows are the prompts' own,
+not yet written to the pool, and the slots are token positions of the row's prompt.
 """
 
 import torch
@@ -31,6 +34,19 @@ def _mark_invalid(rows, num_slots):
 
 
 @gluon.jit
+def _load_slots(idx_row, cols, topk, PARTIAL: gl.constexpr):
+    """``PARTIAL``: the row can end inside its last tile."""
+    if PARTIAL:
+        return gl.load(idx_row + cols, mask=cols < topk, other=-1)
+    return gl.load(idx_row + cols)
+
+
+# The rows of a batch of fresh prompts and the alignment of its bounds: a build for each
+# kind of value would compile while serving.
+@gluon.jit(
+    do_not_specialize=["num_slots"],
+    do_not_specialize_on_alignment=["cu_q", "kv_lens"],
+)
 def _sparse_prefill_tdm_kernel(
     q_ptr,
     k_ptr,
@@ -58,6 +74,7 @@ def _sparse_prefill_tdm_kernel(
     HEAD_DIM: gl.constexpr,
     NUM_STAGES: gl.constexpr,
     TILES: gl.constexpr,
+    FRESH: gl.constexpr,
 ):
     qk_layout: gl.constexpr = gl.amd.AMDWMMALayout(
         3, transposed=True, warp_bases=[], instr_shape=[16, 16, 32]
@@ -88,8 +105,9 @@ def _sparse_prefill_tdm_kernel(
     q_end = gl.load(cu_q + batch + 1)
     query = (q_start + query_relative).to(gl.int64)
     if query < q_end:
-        kv_len = gl.load(kv_lens + batch)
-        visible = query_relative + kv_len - (q_end - q_start) + 1
+        visible = query_relative + 1
+        if not FRESH:
+            visible += gl.load(kv_lens + batch) - (q_end - q_start)
         row_topk = gl.minimum(topk, visible)
         # int32 whatever the dtype of cu_q / kv_lens: buffer_load offsets
         # derive from the tile index.
@@ -106,15 +124,20 @@ def _sparse_prefill_tdm_kernel(
         )
         q = (q * scale * 1.4426950408).to(q_ptr.dtype.element_ty)
 
+        k_base = k_ptr + group * sk_h
+        v_base = v_ptr + group * sv_h
+        if FRESH:
+            k_base += q_start.to(gl.int64) * sk_n
+            v_base += q_start.to(gl.int64) * sv_n
         k_desc = cdna5.tdm.make_tensor_descriptor(
-            base=k_ptr + group * sk_h,
+            base=k_base,
             shape=(num_slots, HEAD_DIM),
             strides=(sk_n, 1),
             block_shape=(BLOCK_N, HEAD_DIM),
             layout=k_smem,
         )
         v_desc = cdna5.tdm.make_tensor_descriptor(
-            base=v_ptr + group * sv_h,
+            base=v_base,
             shape=(num_slots, HEAD_DIM),
             strides=(sv_n, 1),
             block_shape=(BLOCK_N, HEAD_DIM),
@@ -139,12 +162,16 @@ def _sparse_prefill_tdm_kernel(
         gl.static_assert(NUM_STAGES == 2, "lowest is kept for one tile ahead")
         lowest = 0
         for s in gl.static_range(NUM_STAGES - 1):
-            rows = gl.load(idx_row + min(s, TILES - 1) * BLOCK_N + offs_g)
+            rows = _load_slots(
+                idx_row, min(s, TILES - 1) * BLOCK_N + offs_g, topk, FRESH
+            )
             rows, lowest = _mark_invalid(rows, num_slots)
             cdna5.tdm.async_gather(k_desc, rows, k_buf.index(s))
             cdna5.tdm.async_gather(v_desc, rows, v_buf.index(s))
         # The slots of a tile are loaded one tile before its gathers need them.
-        rows = gl.load(idx_row + min(NUM_STAGES - 1, TILES - 1) * BLOCK_N + offs_g)
+        rows = _load_slots(
+            idx_row, min(NUM_STAGES - 1, TILES - 1) * BLOCK_N + offs_g, topk, FRESH
+        )
 
         m_i = gl.full(
             [BLOCK_M], float("-inf"), gl.float32, layout=gl.SliceLayout(1, qk_layout)
@@ -160,7 +187,7 @@ def _sparse_prefill_tdm_kernel(
             cdna5.tdm.async_gather(k_desc, rows, k_buf.index(buf))
             cdna5.tdm.async_gather(v_desc, rows, v_buf.index(buf))
             ahead = gl.minimum(t + NUM_STAGES, TILES - 1)
-            rows = gl.load(idx_row + ahead * BLOCK_N + offs_g)
+            rows = _load_slots(idx_row, ahead * BLOCK_N + offs_g, topk, FRESH)
 
             cur = t % NUM_STAGES
             cdna5.tdm.async_wait(2 * (NUM_STAGES - 1))
@@ -169,7 +196,7 @@ def _sparse_prefill_tdm_kernel(
                 q, k, gl.zeros([BLOCK_M, BLOCK_N], gl.float32, layout=qk_layout)
             )
             if lowest < 0:
-                valid = gl.load(idx_row + t * BLOCK_N + offs_c) >= 0
+                valid = _load_slots(idx_row, t * BLOCK_N + offs_c, topk, FRESH) >= 0
                 scores = gl.where(valid[None, :], scores, float("-inf"))
             lowest = next_lowest
             next_max = gl.maximum(m_i, gl.max(scores, 1))
@@ -210,15 +237,17 @@ def _sparse_prefill_tdm_kernel(
         )
 
 
-def sparse_prefill_tdm_supported(q, k_cache, v_cache, out, slots) -> bool:
+def sparse_prefill_tdm_supported(
+    q, k_cache, v_cache, out, slots, *, fresh: bool = False
+) -> bool:
     """The shapes, dtypes and layouts the kernel was built and checked for (the
     caller checks the GPU)."""
+    kv_dtype = torch.bfloat16 if fresh else torch.float8_e4m3fn
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     return (
         q.dtype == torch.bfloat16
-        and k_cache.dtype == torch.float8_e4m3fn
-        and v_cache.dtype == torch.float8_e4m3fn
+        and k_cache.dtype == v_cache.dtype == kv_dtype
         and slots.dtype == torch.int32
         and head_dim == 256
         and k_cache.shape[1:] == v_cache.shape[1:] == (num_kv_heads, head_dim)
@@ -230,8 +259,8 @@ def sparse_prefill_tdm_supported(q, k_cache, v_cache, out, slots) -> bool:
         and out.shape == q.shape
         and out.dtype == q.dtype
         and slots.shape[0] == total_q
-        # Whole tiles of slots are read.
-        and slots.shape[1] % _BLOCK_N == 0
+        # Whole tiles of slots are read from the pool's table.
+        and (fresh or slots.shape[1] % _BLOCK_N == 0)
         and q.stride(2) == 1
         and k_cache.stride(2) == 1
         and v_cache.stride(2) == 1
@@ -242,7 +271,8 @@ def sparse_prefill_tdm_supported(q, k_cache, v_cache, out, slots) -> bool:
 
 def sparse_prefill_tdm(q, k_cache, v_cache, out, slots, cu_q, kv_lens, scale, *, max_q):
     """``out`` = sparse attention of ``q`` over the pool rows ``slots`` (-1 =
-    none), entries per ``cu_q`` / ``kv_lens``; see ``sparse_gqa_paged_prefill_triton``."""
+    none), entries per ``cu_q`` / ``kv_lens``; see ``sparse_gqa_paged_prefill_triton``.
+    ``kv_lens`` None: fresh prompts, see ``sparse_gqa_fwd_interface_triton``."""
     num_q_heads, head_dim = q.shape[1], q.shape[2]
     num_kv_heads = k_cache.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -273,7 +303,8 @@ def sparse_prefill_tdm(q, k_cache, v_cache, out, slots, cu_q, kv_lens, scale, *,
         BLOCK_N=_BLOCK_N,
         HEAD_DIM=head_dim,
         NUM_STAGES=_NUM_STAGES,
-        TILES=slots.shape[1] // _BLOCK_N,
+        TILES=triton.cdiv(slots.shape[1], _BLOCK_N),
+        FRESH=kv_lens is None,
         num_warps=1,
         waves_per_eu=_WAVES_PER_EU,
     )

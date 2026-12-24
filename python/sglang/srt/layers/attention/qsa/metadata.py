@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
     gather_qsa_compressed_keys,
     qsa_fast_topk,
 )
+from sglang.srt.layers.attention.qsa.prefill_tables import QSAPrefillTables
 from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout
 
 
@@ -98,6 +99,8 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     # Host copy of the extend sequence_lengths; lets prefill MQA skip a device sync.
     prefill_sequence_lengths_cpu: Optional[Tuple[int, ...]] = None
     prefill_tp_layout: Optional[QSAPrefillTPLayout] = None
+    # Host-built tables of a whole-batch extend; None derives them per layer.
+    prefill_tables: Optional[QSAPrefillTables] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.sequence_lengths.to(torch.int32)
@@ -170,12 +173,17 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
                 f"positions={positions.numel()}, mapping={num_valid_tokens}"
             )
         positions = positions[:num_valid_tokens]
-        row_starts, row_ends, compressed_cu_seqlens = build_qsa_row_ranges(
-            sequence_lengths,
-            positions.to(sequence_lengths.device),
-            query_sequence_ids.to(sequence_lengths.device),
-            self.compress_ratio,
-        )
+        tables = self.prefill_tables
+        if tables is not None and query_sequence_ids is self.token_to_batch_idx:
+            row_starts, row_ends = tables.row_starts, tables.row_ends
+            compressed_cu_seqlens = tables.compressed_cu_seqlens
+        else:
+            row_starts, row_ends, compressed_cu_seqlens = build_qsa_row_ranges(
+                sequence_lengths,
+                positions.to(sequence_lengths.device),
+                query_sequence_ids.to(sequence_lengths.device),
+                self.compress_ratio,
+            )
         compressed_keys = gather_qsa_compressed_keys(
             compressed_buffer,
             self.token_slot_table,

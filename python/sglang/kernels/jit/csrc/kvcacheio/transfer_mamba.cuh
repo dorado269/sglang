@@ -9,8 +9,6 @@
 namespace sglang {
 
 constexpr int kBlockSize = 1024;
-constexpr int kBlockQuotaBackup = 2;
-constexpr int kBlockQuotaLoad = 2;
 
 constexpr int kBytesPerThreadPerStep = 16;
 constexpr int kBytesPerBlockPerStep = kBlockSize * kBytesPerThreadPerStep;
@@ -28,65 +26,79 @@ struct MambaTransferParams {
   int64_t layer_id;
   int64_t num_items;
   int64_t num_layers;
+  // Bytes of an item that one block copies in a row; a block takes segments of
+  // items (and layers) in turn. A multiple of kBytesPerBlockPerStep, or item_size.
+  int64_t segment_size;
+  int64_t num_segments;
 };
+
+/// \brief Copy bytes [begin, segment_end) of an item, kBytesPerBlockPerStep in flight
+/// at a time and the next step's loads issued before this step's stores.
+__device__ inline void copy_mamba_segment(
+    const char* src, char* dst, const int64_t begin, const int64_t segment_end, const int64_t item_size) {
+  const int64_t end = segment_end < item_size ? segment_end : item_size;
+  const int64_t base = begin + static_cast<int64_t>(threadIdx.x) * kBytesPerThreadPerStep;
+  if (base >= end) return;
+  uint4 v_cur = device::details::load_nc(reinterpret_cast<const uint4*>(src + base));
+  int64_t off;
+  for (off = base + kBytesPerBlockPerStep; off < end; off += kBytesPerBlockPerStep) {
+    uint4 v_next = device::details::load_nc(reinterpret_cast<const uint4*>(src + off));
+    device::details::store_nc(reinterpret_cast<uint4*>(dst + off - kBytesPerBlockPerStep), v_cur);
+    v_cur = v_next;
+  }
+  device::details::store_nc(reinterpret_cast<uint4*>(dst + off - kBytesPerBlockPerStep), v_cur);
+}
 
 __global__
 __launch_bounds__(kBlockSize, 1) void transfer_mamba_load_kernel(const __grid_constant__ MambaTransferParams params) {
-  const int tid = threadIdx.x;
+  const int64_t total_work = params.num_items * params.num_segments;
 
-  for (int64_t item_id = static_cast<int64_t>(blockIdx.x); item_id < params.num_items; item_id += gridDim.x) {
+  for (int64_t work_id = static_cast<int64_t>(blockIdx.x); work_id < total_work; work_id += gridDim.x) {
+    const int64_t item_id = work_id / params.num_segments;
+    const int64_t begin = work_id % params.num_segments * params.segment_size;
+
     const int64_t src_page = params.src_indices[item_id];
     const int64_t dst_page = params.dst_indices[item_id];
 
     const char* src = params.src_base + src_page * params.src_layout_dim + params.layer_id * params.item_size;
-
     char* dst = params.dst_base + dst_page * params.item_size;
 
-    const int64_t base = static_cast<int64_t>(tid) * kBytesPerThreadPerStep;
-    if (base < params.item_size) {
-      uint4 v_cur = device::details::load_nc(reinterpret_cast<const uint4*>(src + base));
-      int64_t off;
-      for (off = base + kBytesPerBlockPerStep; off < params.item_size; off += kBytesPerBlockPerStep) {
-        uint4 v_next = device::details::load_nc(reinterpret_cast<const uint4*>(src + off));
-        device::details::store_nc(reinterpret_cast<uint4*>(dst + off - kBytesPerBlockPerStep), v_cur);
-        v_cur = v_next;
-      }
-      device::details::store_nc(reinterpret_cast<uint4*>(dst + off - kBytesPerBlockPerStep), v_cur);
-    }
+    copy_mamba_segment(src, dst, begin, begin + params.segment_size, params.item_size);
   }
 }
 
 __global__
 __launch_bounds__(kBlockSize, 1) void transfer_mamba_backup_kernel(const __grid_constant__ MambaTransferParams params) {
-  const int tid = threadIdx.x;
-  const int64_t total_work = params.num_items * params.num_layers;
+  const int64_t total_work = params.num_items * params.num_layers * params.num_segments;
 
   for (int64_t work_id = static_cast<int64_t>(blockIdx.x); work_id < total_work; work_id += gridDim.x) {
-    const int64_t layer_id = work_id % params.num_layers;
-    const int64_t item_id = work_id / params.num_layers;
+    const int64_t begin = work_id % params.num_segments * params.segment_size;
+    const int64_t layer_id = work_id / params.num_segments % params.num_layers;
+    const int64_t item_id = work_id / params.num_segments / params.num_layers;
 
     const int64_t src_page = params.src_indices[item_id];
     const int64_t dst_page = params.dst_indices[item_id];
 
     const char* src = reinterpret_cast<const char*>(params.layer_ptrs[layer_id]) + src_page * params.item_size;
-
     char* dst = params.dst_base + dst_page * params.dst_layout_dim + layer_id * params.item_size;
 
-    const int64_t base = static_cast<int64_t>(tid) * kBytesPerThreadPerStep;
-    if (base < params.item_size) {
-      uint4 v_cur = device::details::load_nc(reinterpret_cast<const uint4*>(src + base));
-      int64_t off;
-      for (off = base + kBytesPerBlockPerStep; off < params.item_size; off += kBytesPerBlockPerStep) {
-        uint4 v_next = device::details::load_nc(reinterpret_cast<const uint4*>(src + off));
-        device::details::store_nc(reinterpret_cast<uint4*>(dst + off - kBytesPerBlockPerStep), v_cur);
-        v_cur = v_next;
-      }
-      device::details::store_nc(reinterpret_cast<uint4*>(dst + off - kBytesPerBlockPerStep), v_cur);
-    }
+    copy_mamba_segment(src, dst, begin, begin + params.segment_size, params.item_size);
   }
 }
 
+/// \tparam kBlockQuota Most blocks of one launch.
+/// \tparam kSegmentSize Segment bytes (MambaTransferParams::segment_size); 0 leaves
+/// an item to one block.
+template <int64_t kBlockQuota, int64_t kSegmentSize>
 struct TransferMambaKernel {
+  static_assert(kSegmentSize % kBytesPerBlockPerStep == 0, "a segment is a whole number of steps");
+
+  static int64_t segment_size(const int64_t item_size) { return kSegmentSize == 0 ? item_size : kSegmentSize; }
+  static int64_t num_segments(const int64_t item_size) {
+    return (item_size + segment_size(item_size) - 1) / segment_size(item_size);
+  }
+  static dim3 grid(const int64_t total_work) { return dim3(static_cast<int>(std::min(kBlockQuota, total_work))); }
+
   // Load: page_first -> layer_first (single layer at a time)
   static void run_pf_lf(
       const tvm::ffi::TensorView src,
@@ -113,9 +125,6 @@ struct TransferMambaKernel {
     if (num_items == 0) return;
 
     const auto device = device_.unwrap();
-    const int grid_x = static_cast<int>(std::min(static_cast<int64_t>(kBlockQuotaLoad), num_items));
-    dim3 grid(grid_x);
-
     const auto params = MambaTransferParams{
         .src_base = static_cast<const char*>(runtime::get_device_accessible_ptr(src)),
         .dst_base = static_cast<char*>(runtime::get_device_accessible_ptr(dst)),
@@ -128,9 +137,11 @@ struct TransferMambaKernel {
         .layer_id = layer_id,
         .num_items = num_items,
         .num_layers = 1,
+        .segment_size = segment_size(item_size),
+        .num_segments = num_segments(item_size),
     };
 
-    LaunchKernel(grid, kBlockSize, device)(transfer_mamba_load_kernel, params);
+    LaunchKernel(grid(num_items * params.num_segments), kBlockSize, device)(transfer_mamba_load_kernel, params);
   }
 
   // Backup: layer_first -> page_first (all layers at once)
@@ -165,10 +176,6 @@ struct TransferMambaKernel {
     if (num_items == 0) return;
 
     const auto device = device_.unwrap();
-    const int64_t total_work = num_items * num_layers;
-    const int grid_x = static_cast<int>(std::min(static_cast<int64_t>(kBlockQuotaBackup), total_work));
-    dim3 grid(grid_x);
-
     const auto params = MambaTransferParams{
         .src_base = nullptr,
         .dst_base = static_cast<char*>(runtime::get_device_accessible_ptr(dst)),
@@ -181,9 +188,12 @@ struct TransferMambaKernel {
         .layer_id = 0,
         .num_items = num_items,
         .num_layers = num_layers,
+        .segment_size = segment_size(item_size),
+        .num_segments = num_segments(item_size),
     };
 
-    LaunchKernel(grid, kBlockSize, device)(transfer_mamba_backup_kernel, params);
+    LaunchKernel(grid(num_items * num_layers * params.num_segments), kBlockSize, device)(
+        transfer_mamba_backup_kernel, params);
   }
 };
 

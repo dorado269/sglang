@@ -1,14 +1,15 @@
-"""``hc_mix_opt`` for prefill-sized row counts: HC norm + low-rank mix (+ the previous
-combine) in three launches that pass the residual streams through memory once.
+"""``hc_mix_opt`` for many rows (prefills, large decode batches): HC norm + low-rank mix
+(+ the previous combine) in three launches that pass the residual streams through memory
+once.
 
-* down (Gluon): grid (row block, K split). A program walks the K chunks of its split,
-  Tensor Data Mover copies one chunk ahead: it forms the pending combine
+* down: grid (row block, K split, part of the columns). A program walks the K chunks of
+  its split, Tensor Data Mover copies one chunk ahead: it forms the pending combine
   ``h + 2 sigmoid(g / HC) * y``, writes it back, and multiplies ``x * (1 + w)`` by the down
   and inject weights. The sum of squares of the raw residual comes out of the same pass, so
   the RMSNorm needs none of its own.
-* reduce (Triton): scales each branch's partial products by its ``rsqrt(mean(x^2) + eps)``
+* reduce: scales each branch's partial products by its ``rsqrt(mean(x^2) + eps)``
   and sums them into ``t = SiLU(down / HC)`` (BF16) and the inject logits (FP32).
-* up (Gluon): grid (row block, column block): the up projection, one accumulator per branch,
+* up: grid (row block, column block): the up projection, one accumulator per branch,
   with the sigmoid gate, the norm and the branch mean in its epilogue.
 
 The rounding points are those of ``hc_mix_opt``.
@@ -18,71 +19,11 @@ from __future__ import annotations
 
 import torch
 import triton
-import triton.language as tl
 
 from sglang.kernels.ops.gemm.hc_mix_opt import gfx1250_gluon_available
 
 _NUM_BUFFERS = 2
 _BLOCK_R = 64
-
-
-@triton.jit(do_not_specialize=["num_rows"])
-def _hc_prefill_reduce_kernel(
-    part_ptr,
-    ss_ptr,
-    t_ptr,
-    g_ptr,
-    rstd_ptr,
-    num_rows,
-    inv_hc,
-    eps,
-    HC: tl.constexpr,
-    HS: tl.constexpr,
-    R: tl.constexpr,
-    NI: tl.constexpr,
-    NP: tl.constexpr,
-    SPB: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
-    """grid (row block, R / BLOCK_R + 1): t chunks; the last column of programs writes the
-    per-branch rstd and the inject logits."""
-    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    rb = tl.program_id(1)
-    mask_m = rows < num_rows
-    rows = rows.to(tl.int64)
-    offs_c = tl.arange(0, HC)
-    offs_s = tl.arange(0, SPB)
-    r = rb * BLOCK_R + tl.arange(0, BLOCK_R)
-    split = (rows[:, None, None] * HC + offs_c[None, :, None]) * SPB + offs_s
-    part = tl.load(
-        part_ptr + split[:, :, :, None] * NP + r[None, None, None, :],
-        mask=mask_m[:, None, None, None] & (r < NP)[None, None, None, :],
-        other=0.0,
-    )
-    ss = tl.load(ss_ptr + split, mask=mask_m[:, None, None], other=0.0)
-    rstd = tl.rsqrt(tl.sum(ss, axis=2) / HS + eps)
-    a = tl.sum(tl.sum(part, axis=2) * rstd[:, :, None], axis=1)
-    if rb * BLOCK_R < R:
-        a = a * inv_hc
-        d = 1.0 + tl.exp2(a * -1.4426950408889634)
-        tl.store(
-            t_ptr + rows[:, None] * R + r[None, :],
-            (a * tl.rsqrt(d * d)).to(t_ptr.dtype.element_ty),
-            mask=mask_m[:, None],
-        )
-    else:
-        tl.store(
-            rstd_ptr + rows[:, None] * HC + offs_c[None, :],
-            rstd,
-            mask=mask_m[:, None],
-        )
-        if NI > 0:
-            tl.store(
-                g_ptr + rows[:, None] * NI + (r - R)[None, :],
-                a,
-                mask=mask_m[:, None] & (r < NP)[None, :],
-            )
 
 
 def _split_rank(r: int) -> tuple[int, int]:
@@ -96,6 +37,14 @@ def _block_k(r: int) -> int:
     return 128 if r <= 320 else 64
 
 
+def hc_mix_opt_prefill_min_rows(r: int, k: int) -> int:
+    """From how many rows on this mix is faster than ``hc_mix_opt``, for weights [r, k]."""
+    if r < 128 or r * k < 1 << 19:
+        return 385  # Programs so small that all of hc_mix_opt's fit on the GPU at once.
+    # Three column parts of 128-wide chunks fill the GPU with fewer rows than two.
+    return 97 if r > 256 and _block_k(r) == 128 else 129
+
+
 def _down_tile(rows: int, hc: int, hs: int, block_k: int, wgps: int) -> tuple[int, int]:
     """(row block, K splits per branch): the first tile that gives no WGP a second
     program. Deep row blocks reload the weights less often, so many rows take the last."""
@@ -106,11 +55,33 @@ def _down_tile(rows: int, hc: int, hs: int, block_k: int, wgps: int) -> tuple[in
     return 128, 1
 
 
+def _column_parts(
+    r: int, ni: int, block_m: int, block_k: int, programs: int, wgps: int
+) -> tuple:
+    """(first column, n1, n2, inject columns) of each part of the down projection.
+
+    Two programs of narrow parts fit the LDS and the registers of a WGP and overlap their
+    waits for memory. The narrowest parts win that leave no WGP a third program."""
+    for width in (128, triton.cdiv(r, 128) * 64, r):
+        starts = range(0, r, width)
+        two_fit = block_m <= 64 and (block_m + 2 * width) * block_k <= 576 * 128
+        if two_fit and programs * len(starts) <= 2 * wgps:
+            break
+    parts = [[n0, *_split_rank(min(width, r - n0)), 0] for n0 in starts]
+    parts[-1][-1] = ni
+    return tuple(map(tuple, parts))
+
+
 def _up_tile(rows: int) -> tuple[int, int, int]:
     """(row block, column block, warps), tuned on MI455 at HS=2560."""
-    if rows <= 768:
-        return 64, 32, 4
-    return (256, 64, 16) if rows > 4096 else (128, 128, 16)
+    if rows <= 320:
+        return 32, 64, 4
+    return (64, 64, 8) if rows <= 768 else (128, 64, 8)
+
+
+def _pad4(n: int) -> int:
+    """TDM copies of 4-byte elements get 16-byte rows."""
+    return triton.cdiv(n, 4) * 4
 
 
 def _tdm_readable(t: torch.Tensor) -> bool:
@@ -147,7 +118,11 @@ def hc_mix_opt_prefill_supported(
         and norm_weight.shape == (k,)
         and w_down.data_ptr() % 16 == 0
         and w_up.data_ptr() % 16 == 0
-        and (inject_weight is None or inject_weight.shape == (hc, k))
+        and norm_weight.data_ptr() % 16 == 0
+        and (
+            inject_weight is None
+            or (inject_weight.shape == (hc, k) and inject_weight.data_ptr() % 16 == 0)
+        )
         and hc in (2, 4)
         and hs % 128 == 0
         and hs // _block_k(r) >= _NUM_BUFFERS
@@ -175,16 +150,16 @@ def hc_mix_opt_prefill(
     """Same contract as ``hc_mix_opt``."""
     m, k = x.shape
     r = w_down.shape[0]
-    n1, n2 = _split_rank(r)
     ni = 0 if inject_weight is None else hc
-    np_ = r + ni
+    np_ = r + _pad4(ni)
     wgps = torch.cuda.get_device_properties(x.device).multi_processor_count
     block_k = _block_k(r)
     down_m, spb = _down_tile(m, hc, hs, block_k, wgps)
+    programs = triton.cdiv(m, down_m) * hc * spb
     new = lambda shape, dtype: torch.empty(shape, dtype=dtype, device=x.device)
     part = new((m, hc * spb, np_), torch.float32)
     ss = new((m, hc * spb), torch.float32)
-    rstd = new((m, hc), torch.float32)
+    rstd = new((hc, _pad4(m)), torch.float32)
     t = new((m, r), x.dtype)
     g = new((m, hc), torch.float32) if ni else None
     out = new((m, hs), x.dtype)
@@ -196,7 +171,11 @@ def hc_mix_opt_prefill(
         h, y, gp = x, x, ss
     # Not at module level: other platforms import this file, and their Triton may not
     # have the gfx1250 backend.
-    from sglang.kernels.ops.gemm.hc_mix_opt_prefill_gluon import launch_down, launch_up
+    from sglang.kernels.ops.gemm.hc_mix_opt_prefill_gluon import (
+        launch_down,
+        launch_reduce,
+        launch_up,
+    )
 
     launch_down(
         h,
@@ -210,33 +189,26 @@ def hc_mix_opt_prefill(
         ss,
         hc=hc,
         hs=hs,
-        n1=n1,
-        n2=n2,
+        r=r,
+        parts=_column_parts(r, ni, down_m, block_k, programs, wgps),
         spb=spb,
         pending=pending is not None,
         block_m=down_m,
         block_k=block_k,
         num_buffers=_NUM_BUFFERS,
     )
-    red_m, red_r = 8 if spb == 4 else 16, 64
-    _hc_prefill_reduce_kernel[(triton.cdiv(m, red_m), r // red_r + 1)](
+    launch_reduce(
         part,
         ss,
         t,
-        g if ni else part,
+        g,
         rstd,
-        m,
-        1.0 / hc,
         eps,
-        HC=hc,
-        HS=hs,
-        R=r,
-        NI=ni,
-        NP=np_,
-        SPB=spb,
-        BLOCK_M=red_m,
-        BLOCK_R=red_r,
-        num_warps=4,
+        hc=hc,
+        hs=hs,
+        spb=spb,
+        block_m=8 if spb == 4 else 16,
+        block_r=_BLOCK_R,
     )
     up_m, up_j, up_warps = _up_tile(m)
     launch_up(
@@ -253,5 +225,6 @@ def hc_mix_opt_prefill(
         block_r=_BLOCK_R,
         num_buffers=_NUM_BUFFERS,
         num_warps=up_warps,
+        x_last=up_m > 64,
     )
     return out, g

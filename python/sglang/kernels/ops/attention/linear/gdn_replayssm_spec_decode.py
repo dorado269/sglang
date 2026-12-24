@@ -40,6 +40,7 @@ mask, so this kernel is valid only for linear draft chains
 from __future__ import annotations
 
 import functools
+from types import ModuleType
 from typing import NamedTuple
 
 import torch
@@ -47,7 +48,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import mul_rn_f32
-from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
+from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels, is_tf32_supported
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 
 _IS_GFX95 = is_gfx95_supported()
@@ -105,6 +106,10 @@ def _use_row_commit(checkpoint_state, d_cache, K) -> bool:
         and d_cache.shape[-2] == _TILED_COMMIT_RING
         and K == triton.next_power_of_2(K)
     )
+
+
+def _gfx1250_verify() -> ModuleType | None:
+    return gfx1250_kernels("gdn_replayssm_verify_gfx1250", "attention.linear")
 
 
 class _TiledCommitLaunch(NamedTuple):
@@ -1777,6 +1782,8 @@ def gdn_replayssm_spec_decode(
     launch_mode: str = "both",
     # Triton only accepts TF32 input precision on Ampere-or-newer NVIDIA GPUs.
     dot_precision: str = "tf32" if is_tf32_supported else "ieee",
+    # What gdn_replayssm_verify_conv returned: q / k / v are from before the convolution.
+    conv: NamedTuple | None = None,
 ):
     """GDN cached speculative-decode on a CIRCULAR ring cache (split-qkv varlen).
 
@@ -1807,6 +1814,48 @@ def gdn_replayssm_spec_decode(
         block_v, num_stages = 128, 1
     if is_flush.dtype != torch.int8:
         is_flush = is_flush.to(torch.int8)
+
+    gluon = _gfx1250_verify() if launch_mode == "verify" else None
+    if gluon is not None and gluon.supports(
+        q=q,
+        v=v,
+        checkpoint_state=checkpoint_state,
+        d_cache=d_cache,
+        k_cache=k_cache,
+        d_low_cache=rawv_cache,
+        k_low_cache=rawk_cache,
+        beta_cache=beta_cache,
+        query_start_loc=query_start_loc,
+        max_spec_len=max_spec_len,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    ):
+        gluon.launch(
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            out=out,
+            checkpoint_state=checkpoint_state,
+            d_cache=d_cache,
+            k_cache=k_cache,
+            g_cache=g_cache,
+            d_low_cache=rawv_cache,
+            k_low_cache=rawk_cache,
+            query_start_loc=query_start_loc,
+            ssm_state_indices=ssm_state_indices,
+            replay_indices=replay_indices,
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            scale=scale,
+            null_block_id=null_block_id,
+            conv=conv,
+        )
+        return out
+    assert conv is None, "only the gfx1250 verify convolves"
 
     if launch_mode in ("both", "flush"):
         if rawv_cache is None or rawk_cache is None or beta_cache is None:
@@ -1902,6 +1951,67 @@ def gdn_replayssm_spec_decode(
             dot_precision,
         )
     return out
+
+
+def gdn_replayssm_verify_conv(
+    *,
+    mixed_qkv: torch.Tensor,  # [total_tokens, (2 * H + HV) * K]  pre-conv
+    num_k_heads: int,
+    num_v_heads: int,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    activation: str,
+    conv_states: torch.Tensor,
+    state_indices: torch.Tensor,
+    window: torch.Tensor,
+    window_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    checkpoint_state: torch.Tensor,
+    d_cache: torch.Tensor,
+    k_cache: torch.Tensor,
+    rawv_cache: torch.Tensor | None,
+    rawk_cache: torch.Tensor | None,
+    beta_cache: torch.Tensor | None,
+    max_spec_len: int,
+) -> NamedTuple | None:
+    """The ``conv`` argument with which the verify of a linear chain also runs the causal
+    convolution in front of it, or None where the caller has to convolve.
+
+    Such a verify stores the conv window but leaves ``conv_states`` to the commit, which
+    rolls them to the accepted step either way."""
+    verify = _gfx1250_verify()
+    update = gfx1250_kernels("causal_conv1d_gfx1250", "mamba")
+    if verify is None or update is None:
+        return None
+    tokens, key_width = mixed_qkv.shape[0], num_k_heads * checkpoint_state.shape[-1]
+    if not (
+        verify.supports(
+            q=mixed_qkv[:, :key_width].view(tokens, num_k_heads, -1),
+            v=mixed_qkv[:, 2 * key_width :].view(tokens, num_v_heads, -1),
+            checkpoint_state=checkpoint_state,
+            d_cache=d_cache,
+            k_cache=k_cache,
+            d_low_cache=rawv_cache,
+            k_low_cache=rawk_cache,
+            beta_cache=beta_cache,
+            query_start_loc=query_start_loc,
+            max_spec_len=max_spec_len,
+            use_qk_l2norm_in_kernel=True,
+        )
+        and update.supports(
+            x=mixed_qkv.view(-1, max_spec_len, mixed_qkv.shape[1]).transpose(1, 2),
+            conv_state=conv_states,
+            weight=weight,
+            bias=bias,
+            activation=activation,
+            conv_state_indices=state_indices,
+            num_accept_tokens=None,
+            window=window,
+            window_indices=window_indices,
+        )
+    ):
+        return None
+    return verify.ConvInputs(weight, conv_states, window, window_indices)
 
 
 def commit_gdn_replayssm_spec(
@@ -2190,3 +2300,49 @@ def commit_gdn_replayssm_after_verify(
                 src_indices_raw,
                 raw_indices=conv_raw_indices,
             )
+
+
+def _prewarm_row_counts(max_rows: int) -> list[int]:
+    """Batch sizes that reach every specialization of the cursor kernels: they are built
+    for the next power of two, and once more where the count is a multiple of 16."""
+    counts, size = {1}, 2
+    while size < 2 * max_rows:
+        last = min(size, max_rows)
+        counts |= {size // 2 + 1, max(last - last % 16, size // 2 + 1)}
+        size *= 2
+    return sorted(counts)
+
+
+def prewarm_gdn_replayssm_commit(
+    *,
+    spec_state,  # MambaPool.SpeculativeState (all layers)
+    write_pos: torch.Tensor,
+    cache_base: torch.Tensor,
+    is_flush: torch.Tensor,
+    max_rows: int,
+    max_spec_len: int,
+    has_track: bool,
+    fold_every_commit: bool,
+) -> None:
+    """Build the kernels of the commit before serving. It runs after the verify graph, so
+    no graph capture at init reaches it. Every row is a padding row: no state, no ring
+    and no cursor changes."""
+    device = write_pos.device
+    for rows in _prewarm_row_counts(max_rows):
+        # The dtypes a verify's metadata and its acceptance have.
+        slots = torch.full((rows,), -1, dtype=torch.int32, device=device)
+        steps = torch.zeros((rows,), dtype=torch.int64, device=device)
+        commit_gdn_replayssm_after_verify(
+            spec_state=spec_state,
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            state_batch_indices=slots,
+            replay_indices=slots,
+            accept_lens=torch.ones_like(slots),
+            last_correct_step_indices=steps,
+            fold_every_commit=fold_every_commit,
+            max_spec_len=max_spec_len,
+            mamba_track_indices=steps - 1 if has_track else None,
+            mamba_steps_to_track=steps - 1 if has_track else None,
+        )

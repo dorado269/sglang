@@ -62,7 +62,7 @@ class TestQSAPrefillTiles(CustomTestCase):
                 sparse_attn, "_get_best_config", lambda *a, **kw: config
             )
             generic_kernel = patch.object(
-                sparse_attn, "_use_sparse_prefill_tdm", lambda *a: False
+                sparse_attn, "_use_sparse_prefill_tdm", lambda *a, **kw: False
             )
             with tile, generic_kernel:
                 out = run()[rows].double()
@@ -214,7 +214,7 @@ class TestQSASparsePrefillTDMAccuracy(CustomTestCase):
                     self.assertEqual(kernel.called, mover)
                     self.assertTrue(torch.equal(out, batch.run()))
                 no_mover = patch.object(
-                    sparse_attn, "_use_sparse_prefill_tdm", lambda *a: False
+                    sparse_attn, "_use_sparse_prefill_tdm", lambda *a, **kw: False
                 )
                 with no_mover:
                     self.assertTrue(torch.equal(out, batch.run()))
@@ -233,7 +233,7 @@ class TestQSASparsePrefillTDMAccuracy(CustomTestCase):
             self.assertIs(batch.run(out=out), out)
             self.assertTrue(kernel.called)
         generic_kernel = patch.object(
-            sparse_attn, "_use_sparse_prefill_tdm", lambda *a: False
+            sparse_attn, "_use_sparse_prefill_tdm", lambda *a, **kw: False
         )
         with generic_kernel:
             self.assertTrue(torch.equal(out, batch.run()))

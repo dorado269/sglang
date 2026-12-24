@@ -660,6 +660,7 @@ def test_qsa_indexer_ignores_dp_attention_token_padding():
             decode_logical_positions=None,
             pending_ring_slots=None,
             prefill_tp_layout=None,
+            prefill_tables=None,
             get_token_to_batch_idx=lambda: mapping,
             prefill_max_row_keys=lambda *_: None,
             get_prefill_mqa_inputs=lambda layer_id, logical_positions, query_sequence_ids=None: (
@@ -945,6 +946,7 @@ def test_qsa_extend_rope_matrix_uses_mrope_coordinates():
         extend_seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
         extend_seq_lens_cpu=[num_tokens],
         extend_prefix_lens=torch.zeros(1, dtype=torch.int32),
+        attn_cp_metadata=None,
         positions=flat,
         mrope_positions=mrope,
         input_ids=torch.zeros(num_tokens, dtype=torch.int32),
@@ -1127,6 +1129,7 @@ class _DispatchMetadata:
     decode_logical_positions = None
     pending_ring_slots = None
     prefill_tp_layout = None
+    prefill_tables = None
     is_cuda_graph = False
     # Consumed by the real _pending_ring_slots helper the dispatch indexer
     # borrows: one token row owned by request slot 1.
@@ -2287,6 +2290,7 @@ def _qsa_prefix_case(cache_dtype, prefix_lens, extend_lens, *, heads=(4, 2), dim
     backend.forward_metadata = SimpleNamespace(
         token_slot_table=req_to_token[rows, : max(seq_lens)],
         sequence_lengths=torch.tensor(seq_lens, dtype=torch.int32, device=device),
+        prefill_tables=None,
     )
     layer = SimpleNamespace(
         layer_id=0,

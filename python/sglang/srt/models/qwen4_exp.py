@@ -35,6 +35,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
@@ -2198,6 +2199,18 @@ class Qwen4ExpLinearDecoderLayer(
         return self._run_ffn_stage(hidden_states, forward_batch)
 
 
+def _takes_fp8_gate_output(
+    o_proj: nn.Module, *, num_tokens: int, forward_batch: ForwardBatch
+) -> bool:
+    """Whether o_proj takes the FP8 copy that the attention backend's gate kernel attaches
+    to its output. RadixAttention returns the output of a padded extend in another tensor,
+    which does not carry the copy, and on gfx1250 the gated BF16 output is then missing."""
+    return (
+        per_token_fp8_linear_applies(o_proj)
+        and padded_extend_real_tokens(num_tokens, forward_batch) is None
+    )
+
+
 class Qwen4ExpAttentionDecoderLayer(
     Qwen4ExpLayerExtensionMixin, Qwen3_5AttentionDecoderLayer
 ):
@@ -2407,13 +2420,25 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states, positions, forward_batch
             )
 
-        if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
+        # A prefill graph replays the attention as an eager break. On gfx1250 the gate then
+        # stays in the graph, where its FP8 output reaches o_proj without the BF16 one.
+        gate_in_graph = (
+            _is_gfx1250
+            and is_in_breakable_cuda_graph()
+            and per_token_fp8_linear_applies(self.o_proj)
+        )
+        if (
+            gate is not None
+            and "topk_indices" in attention_kwargs
+            and q.is_cuda
+            and not gate_in_graph
+        ):
             attention_kwargs["output_gate"] = gate
             gate = None
         # When the attention backend applies the gate and o_proj takes per-token FP8, its
         # gate kernel also writes the FP8 copy of the gated output for o_proj to take.
-        fp8_gate_output = "output_gate" in attention_kwargs and (
-            per_token_fp8_linear_applies(self.o_proj)
+        fp8_gate_output = "output_gate" in attention_kwargs and _takes_fp8_gate_output(
+            self.o_proj, num_tokens=q.shape[0], forward_batch=forward_batch
         )
         with per_token_fp8_gate_output() if fp8_gate_output else nullcontext():
             attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
@@ -2423,6 +2448,11 @@ class Qwen4ExpAttentionDecoderLayer(
                 return apply_per_token_fp8_linear(
                     *fp8, self.o_proj, output_dtype=attn_output.dtype
                 )
+        if gate is not None and gate_in_graph:
+            fp8 = fused_sigmoid_mul(attn_output, gate, quant=True)
+            return apply_per_token_fp8_linear(
+                *fp8, self.o_proj, output_dtype=attn_output.dtype
+            )
         if gate is not None:
             if attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the

@@ -206,13 +206,13 @@ contiguous = input_guard
 
 
 @lru_cache(maxsize=None)
-def gfx1250_kernels(module: str) -> Optional[ModuleType]:
-    """The Gluon kernels in ``fla.<module>``, or None where the caller keeps its Triton
-    kernel: another GPU, or a Triton without the Gluon ops they need."""
+def gfx1250_kernels(module: str, group: str = "attention.fla") -> Optional[ModuleType]:
+    """The Gluon kernels in ``ops.<group>.<module>``, or None where the caller keeps its
+    Triton kernel: another GPU, or a Triton without the Gluon ops they need."""
     if not is_gfx1250_supported():
         return None
     try:
-        return importlib.import_module(f"sglang.kernels.ops.attention.fla.{module}")
+        return importlib.import_module(f"sglang.kernels.ops.{group}.{module}")
     except ImportError:  # Triton without Gluon's gfx1250 (cdna5) ops
         return None
 

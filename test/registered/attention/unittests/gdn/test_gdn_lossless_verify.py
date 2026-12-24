@@ -4,17 +4,18 @@ Target-verify keeps each draft step's (u, k, g) tuple instead of a full
 [HV, V, K] state snapshot, and the commit replays the accepted prefix. Every
 check here is exact (``torch.equal``) against the snapshot verify, driven
 through the real pools, the real verify kernel and the real commit entry point
-``HybridLinearAttnBackend.update_mamba_state_after_mtp_verify``.
+``HybridLinearAttnBackend.update_mamba_state_after_mtp_verify``. The snapshots
+come from the kernel that also writes the tuples: the gfx1250 snapshot verify
+adds in another order.
 """
 
 import types
 import unittest
+from unittest import mock
 
 import torch
 
-from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
-    fused_sigmoid_gating_delta_rule_update,
-)
+from sglang.kernels.ops.attention.linear import fused_sigmoid_gating_recurrent
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateDType,
@@ -120,6 +121,9 @@ def _inputs(d, h, hv, seed, n=N):
     ]
 
 
+@mock.patch.object(
+    fused_sigmoid_gating_recurrent, "gfx1250_kernels", new=lambda *args: None
+)
 def _verify(pool, inputs, d, rows, sel=ALL_ROWS):
     """GDNAttnBackend.forward_extend's target-verify call, for every layer, on
     the verify rows ``sel``."""
@@ -130,7 +134,7 @@ def _verify(pool, inputs, d, rows, sel=ALL_ROWS):
         lc = pool.mamba_cache.at_layer_idx(layer)
         lossless = lc.intermediate_ssm_u is not None
         outs.append(
-            fused_sigmoid_gating_delta_rule_update(
+            fused_sigmoid_gating_recurrent.fused_sigmoid_gating_delta_rule_update(
                 **x,
                 initial_state_source=lc.temporal,
                 initial_state_indices=slots,
